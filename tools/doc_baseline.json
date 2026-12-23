@@ -1,0 +1,14 @@
+{
+  "C1": {
+    "name": "示例计算器",
+    "rel": "core/example_calc",
+    "code_sha256": "fd3940fffba0e565ba44af5d5edeb32754b9fb0ca50f57a86000b6b550a001dc",
+    "docs_sha256": "207d5f3681c204d47b99201879cfb30dd06a8c89fbac6b10648dfe2c9040910d"
+  },
+  "A1": {
+    "name": "示例命令行入口",
+    "rel": "app/example_cli",
+    "code_sha256": "695e11e6cbbac2ed05771a627da1085553e93dcc78d5878528ea026a3a55f072",
+    "docs_sha256": "7deafff85a095bd6eddec435f00e98572b201b6e66ad1a7be219c65d6b732ae3"
+  }
+}

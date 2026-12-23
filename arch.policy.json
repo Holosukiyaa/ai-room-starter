@@ -1,0 +1,63 @@
+{
+  "project_name": "ai-room-starter",
+  "description": "基于最优数学阈值抽离的薄契约浅树房间式 AI 开发骨架",
+  "roots": [
+    "core",
+    "app"
+  ],
+  "root_labels": {
+    "core": "核心领域（纯业务逻辑与公共能力）",
+    "app": "应用入口（CLI / API / UI 编排）"
+  },
+  "map_file": "MAP.md",
+  "baseline_file": "tools/doc_baseline.json",
+  "hard_gates": {
+    "max_doc_bytes": 2048,
+    "max_doc_chars": 600,
+    "require_division": true,
+    "forbid_cross_room_in_code": true,
+    "require_ports_gateway": true,
+    "require_declared_connections": true
+  },
+  "soft_gates": {
+    "min_room_lines": 100,
+    "sweet_spot_min": 300,
+    "sweet_spot_max": 700,
+    "max_room_lines_warn": 1000,
+    "max_depth": 2,
+    "max_ports_ratio_warn": 0.20,
+    "max_fast_gate_seconds": 3.0
+  },
+  "waivers": {
+    "rooms": {
+      "C1": "示例骨架房，仅演示边界与调用约定",
+      "A1": "示例骨架房，仅演示跨房 ports 调用"
+    }
+  },
+  "sync_loop": {
+    "fast_test_command": [
+      "python",
+      "-B",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tests",
+      "-p",
+      "test_*.py"
+    ],
+    "forbidden_prefixes": [
+      "target/",
+      "dist/",
+      "build/",
+      "out/",
+      "runs_root/",
+      "demo_artifacts/"
+    ],
+    "forbidden_segment_suffixes": [
+      "-runs",
+      "-instances",
+      "-exports"
+    ]
+  }
+}
