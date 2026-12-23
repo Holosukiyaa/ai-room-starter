@@ -564,7 +564,7 @@ def _ast_without_docs(path: Path) -> str:
             and isinstance(body[0].value.value, str)
         ):
             node.body = body[1:] or [ast.Pass()]
-    return ast.dump(tree, include_attributes=False)
+    return ast.unparse(tree)
 
 
 def _module_file(base: Path, level: int, module: str) -> Path | None:
