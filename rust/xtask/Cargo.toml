@@ -6,7 +6,7 @@ publish = false
 
 # 仓库自带的施工工具：cargo xtask <命令>。不是房间，不参与体检。
 [dependencies]
-proc-macro2 = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 serde_json = "1"
 syn = { version = "2", features = ["full"] }

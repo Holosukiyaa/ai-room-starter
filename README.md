@@ -45,7 +45,12 @@ cd my-app && git init
 | 大门只做导出，不写实现 | 阻断 |
 | `ROOM.md` ≤ 600 字，不能留模板占位 | 阻断 |
 | **对外接口变了，`ROOM.md` 必须跟着改**（改函数体、私有代码、注释不算） | 阻断 |
-| `MAP.md` 必须是最新的（提交钩子会自动刷新） | 阻断 |
+| `MAP.md` 必须是最新的 | 阻断 |
+| 不准提交真 Key（`sk-`、`ghp_`、`AKIA`、私钥……）和 `.env`、`*.pem` 等密钥文件 | 阻断 |
 | 单房代码超过 1200 行 | 黄灯 |
+
+提交钩子检查的是**暂存区快照**：`git add -p` 只暂存一部分时，查的就是真正要提交的内容；钩子不会替你改文件或 `git add`。
+
+每条规则在两个模板里都有回归测试（Rust：`rust/xtask/src/tests.rs`，Python：`python/tools/test_rooms.py`），用例就是对应的绕过写法。
 
 > 旧版多语言骨架（Python 脚本扫描 py/ts/js/rs）保留在 tag [`v1-multilang`](https://github.com/Holosukiyaa/ai-room-starter/tree/v1-multilang)。

@@ -1,3 +1,3 @@
 #!/bin/sh
-# 由 cargo xtask hooks 安装：提交前跑房间门禁。
+# 由 cargo xtask hooks 安装：提交前检查暂存区。
 exec cargo xtask gate

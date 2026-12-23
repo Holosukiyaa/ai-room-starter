@@ -41,9 +41,9 @@ python tools/rooms.py check
 | 分层 / 防循环 | `pyproject.toml` 的 `layers`；依赖只能往后指，不能成环 | `rooms.py` |
 | 速读卡 | `ROOM.md`，≤ 600 字 | `rooms.py` |
 | 全景地图 | `MAP.md`，自动生成：房间、依赖、导出接口、mermaid 依赖图 | `rooms.py` |
-| 防文档过期 | 对外接口指纹（只看签名）写进 `rooms.lock`，接口变了必须改 `ROOM.md` | `rooms.py` |
+| 防文档过期 | 对外接口指纹写进 `rooms.lock`：只看 `__all__` 导出的签名；可执行房间用 `interface` 声明参数文件。接口变了必须改 `ROOM.md` | `rooms.py` |
 
-Python 没有编译器帮忙守边界，所以 `rooms.py` 把常见的绕过写法都堵上了：直接 import 内部模块、`import myapp.core` 后点属性、`importlib.import_module`、`__import__`、`sys.modules`、`sys.path`。
+Python 没有编译器帮忙守边界，所以 `rooms.py` 把常见的绕过写法都堵上了：直接 import 内部模块、`import myapp.core` 后点属性、`importlib` / `runpy` / `pkgutil`（不管怎么导入）、`__import__`、`getattr(房间, "_私有")`、`x = 房间; x._私有`、`sys.modules` / `sys.path`（含别名和 `from sys import ...`）。这些规则防的是顺手越界，不是恶意绕过。
 
 文档只在**公开签名变化**时才拦。每改一行就要求改文档，AI 会学会随手往 `ROOM.md` 里加空格交差；现在拦得少，每次都值得认真改。
 
@@ -70,7 +70,7 @@ Python 没有编译器帮忙守边界，所以 `rooms.py` 把常见的绕过写�
 | `map` | 刷新 `MAP.md` |
 | `check` | 体检，只读，CI 用 |
 | `lock [--force]` | 写好 `ROOM.md` 后登记指纹；接口变了但文档没改时会拒绝 |
-| `gate` | pre-commit 用：自动刷新地图 + 体检（+ ruff） |
+| `gate` | pre-commit 用：检查暂存区快照（体检 + 密钥扫描 + ruff），不会替你改文件或 `git add` |
 | `hooks` | 安装 pre-commit 钩子 |
 | `ci` | 体检 + 全量测试（+ ruff） |
 

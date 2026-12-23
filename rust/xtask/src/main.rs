@@ -4,24 +4,30 @@ mod api;
 mod check;
 mod map;
 mod scaffold;
+mod secrets;
 mod ws;
 
+#[cfg(test)]
+mod tests;
+
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rest = args.get(1..).unwrap_or(&[]);
+    let root = ws::root();
     let result = match args.first().map(String::as_str) {
-        Some("init") => scaffold::init(rest),
-        Some("new") => scaffold::new_room(rest),
-        Some("map") => cmd_map(),
-        Some("check") => cmd_check(),
-        Some("lock") => cmd_lock(rest.iter().any(|a| a == "--force")),
-        Some("gate") => cmd_gate(),
-        Some("hooks") => cmd_hooks(),
-        Some("ci") => cmd_ci(),
+        Some("init") => scaffold::init(&root, rest),
+        Some("new") => scaffold::new_room(&root, rest),
+        Some("map") => cmd_map(&root),
+        Some("check") => cmd_check(&root),
+        Some("lock") => cmd_lock(&root, rest.iter().any(|a| a == "--force")),
+        Some("gate") => gate(&root, true),
+        Some("hooks") => cmd_hooks(&root),
+        Some("ci") => cmd_ci(&root),
         _ => {
             println!("{}", HELP.trim());
             Ok(())
@@ -44,13 +50,13 @@ const HELP: &str = r#"
   map                                            刷新 MAP.md
   check                                          体检（只读，CI 用）
   lock [--force]                                 登记接口指纹（改完 ROOM.md 后运行）
-  gate                                           提交前门禁：刷新 MAP.md + 体检 + fmt 检查
+  gate                                           提交前门禁：检查暂存区快照 + fmt
   hooks                                          安装 git pre-commit 钩子
   ci                                             fmt + 体检 + clippy + 全量测试
 "#;
 
-pub(crate) fn cmd_map() -> Result<(), String> {
-    let w = ws::load()?;
+pub(crate) fn cmd_map(root: &Path) -> Result<(), String> {
+    let w = ws::load_at(root)?;
     let facts = check::analyze_all(&w);
     let text = map::render(&w, &facts);
     let path = w.root.join(check::MAP_FILE);
@@ -66,13 +72,22 @@ pub(crate) fn cmd_map() -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_check() -> Result<(), String> {
+fn cmd_check(root: &Path) -> Result<(), String> {
     let t0 = Instant::now();
-    let w = ws::load()?;
+    let w = ws::load_at(root)?;
     let facts = check::analyze_all(&w);
-    let report = check::check(&w, &facts);
+    let report = check::check(&w, &facts, true);
+    print_report(&w, &facts, &report, t0)
+}
+
+fn print_report(
+    w: &ws::Workspace,
+    facts: &[check::Facts],
+    report: &check::Report,
+    t0: Instant,
+) -> Result<(), String> {
     println!("=== 房间体检 · {} 间房 ===", w.rooms.len());
-    for (r, f) in w.rooms.iter().zip(&facts) {
+    for (r, f) in w.rooms.iter().zip(facts) {
         println!(
             "  {:<4} {:<10} {:<20} {:>5} 行",
             r.id(),
@@ -96,8 +111,8 @@ fn cmd_check() -> Result<(), String> {
     }
 }
 
-fn cmd_lock(force: bool) -> Result<(), String> {
-    let w = ws::load()?;
+fn cmd_lock(root: &Path, force: bool) -> Result<(), String> {
+    let w = ws::load_at(root)?;
     let facts = check::analyze_all(&w);
     let old = check::read_lock(&w.root);
     let mut refused = Vec::new();
@@ -134,43 +149,94 @@ fn cmd_lock(force: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_gate() -> Result<(), String> {
-    let t0 = Instant::now();
-    {
-        let w = ws::load()?;
-        let facts = check::analyze_all(&w);
-        let text = map::render(&w, &facts);
-        let path = w.root.join(check::MAP_FILE);
-        if fs::read_to_string(&path)
-            .unwrap_or_default()
-            .replace("\r\n", "\n")
-            != text
-        {
-            fs::write(&path, &text).map_err(|e| e.to_string())?;
-            let _ = Command::new("git")
-                .args(["add", check::MAP_FILE])
-                .current_dir(&w.root)
-                .status();
-            println!("[gate] 已自动刷新并暂存 {}", check::MAP_FILE);
+/// 暂存区快照：把 git 索引里的内容导出到临时目录，检查的就是「真正要提交的东西」。
+/// `git add -p` 部分暂存时，未暂存的改动不会影响结果。
+pub(crate) struct Snapshot {
+    dir: PathBuf,
+    /// 项目在快照里的位置（项目可能是仓库的子目录）。
+    pub(crate) project: PathBuf,
+}
+
+impl Snapshot {
+    pub(crate) fn staged(root: &Path) -> Result<Self, String> {
+        let git = |args: &[&str]| -> Result<String, String> {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .map_err(|e| format!("无法运行 git：{e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git {} 失败（当前目录是 git 仓库吗？）：{}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        let top = PathBuf::from(git(&["rev-parse", "--show-toplevel"])?);
+        let prefix = git(&["rev-parse", "--show-prefix"])?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("ai-room-gate-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let snap = Snapshot {
+            project: dir.join(&prefix),
+            dir,
+        };
+        let dest = format!("{}/", snap.dir.to_string_lossy().replace('\\', "/"));
+        let out = Command::new("git")
+            .args([
+                "checkout-index",
+                "--all",
+                "--force",
+                &format!("--prefix={dest}"),
+            ])
+            .current_dir(&top)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "导出暂存区失败：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
         }
+        Ok(snap)
     }
-    cmd_check()?;
-    if has_subcommand("fmt") {
-        cargo(&["fmt", "--all", "--", "--check"])
-            .map_err(|_| "代码格式不对：运行 cargo fmt".to_string())?;
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// 提交前门禁：只看暂存区。MAP.md 过期时直接拦下，不替你偷偷 git add。
+pub(crate) fn gate(root: &Path, fmt: bool) -> Result<(), String> {
+    let t0 = Instant::now();
+    let snap = Snapshot::staged(root)?;
+    println!("[gate] 检查暂存区快照（未暂存的改动不参与）");
+    let w = ws::load_at(&snap.project)?;
+    let facts = check::analyze_all(&w);
+    let report = check::check(&w, &facts, false);
+    print_report(&w, &facts, &report, t0)?;
+    if fmt && has_subcommand("fmt") {
+        cargo_in(&snap.project, &["fmt", "--all", "--", "--check"])
+            .map_err(|_| "暂存的代码格式不对：运行 cargo fmt 后重新 git add".to_string())?;
     }
     println!("[gate] 通过（{:.2}s）", t0.elapsed().as_secs_f32());
     Ok(())
 }
 
-fn cmd_hooks() -> Result<(), String> {
-    let root = ws::root();
+fn cmd_hooks(root: &Path) -> Result<(), String> {
     let dir = root.join(".githooks");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let hook = dir.join("pre-commit");
     fs::write(
         &hook,
-        "#!/bin/sh\n# 由 cargo xtask hooks 安装：提交前跑房间门禁。\nexec cargo xtask gate\n",
+        "#!/bin/sh\n# 由 cargo xtask hooks 安装：提交前检查暂存区。\nexec cargo xtask gate\n",
     )
     .map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -180,7 +246,7 @@ fn cmd_hooks() -> Result<(), String> {
     }
     let ok = Command::new("git")
         .args(["config", "core.hooksPath", ".githooks"])
-        .current_dir(&root)
+        .current_dir(root)
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -191,32 +257,35 @@ fn cmd_hooks() -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_ci() -> Result<(), String> {
+fn cmd_ci(root: &Path) -> Result<(), String> {
     if has_subcommand("fmt") {
-        cargo(&["fmt", "--all", "--", "--check"])?;
+        cargo_in(root, &["fmt", "--all", "--", "--check"])?;
     } else {
         println!("[ci] 没装 rustfmt，跳过格式检查（rustup component add rustfmt）");
     }
-    cmd_check()?;
+    cmd_check(root)?;
     if has_subcommand("clippy") {
-        cargo(&[
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ])?;
+        cargo_in(
+            root,
+            &[
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        )?;
     } else {
         println!("[ci] 没装 clippy，跳过（rustup component add clippy）");
     }
-    cargo(&["test", "--workspace"])
+    cargo_in(root, &["test", "--workspace"])
 }
 
-fn cargo(args: &[&str]) -> Result<(), String> {
+fn cargo_in(dir: &Path, args: &[&str]) -> Result<(), String> {
     let ok = Command::new(ws::cargo())
         .args(args)
-        .current_dir(ws::root())
+        .current_dir(dir)
         .status()
         .map(|s| s.success())
         .unwrap_or(false);

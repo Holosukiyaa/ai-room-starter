@@ -2,6 +2,8 @@ id = "A1"
 title = "命令行入口"
 summary = "解析命令行参数，调用 C1 计价，打印结算摘要。"
 depends = ["pricing"]
+# 可执行房间不导出名字：把定义命令行参数的文件声明为接口，参数一变就要求更新 ROOM.md
+interface = ["_args.py"]
 
 [division]
 why = "把输入解析和输出文案挡在核心逻辑之外，换成 HTTP 入口时 C1 不用动。"

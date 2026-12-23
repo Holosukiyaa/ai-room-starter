@@ -26,6 +26,8 @@ pub struct Room {
     pub has_bin: bool,
     /// 普通依赖里的本地 path 依赖（crate 名）。
     pub dep_crates: Vec<String>,
+    /// dev / build 依赖里的本地 path 依赖：同样受分层约束。
+    pub dev_dep_crates: Vec<String>,
 }
 
 impl Room {
@@ -48,6 +50,17 @@ impl Room {
     pub fn tag(&self) -> String {
         let id = if self.id().is_empty() { "?" } else { self.id() };
         format!("[{id} {}]", self.title())
+    }
+    /// metadata.room.interface：算作对外接口的文件（相对房间目录）。
+    pub fn interface(&self) -> Vec<String> {
+        self.meta["interface"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -91,10 +104,11 @@ pub fn cargo() -> String {
     std::env::var("CARGO").unwrap_or_else(|_| "cargo".into())
 }
 
-pub fn load() -> Result<Workspace, String> {
+/// 读取指定目录的工作区（提交门禁用它检查暂存区快照）。
+pub fn load_at(dir: &Path) -> Result<Workspace, String> {
     let out = Command::new(cargo())
         .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(root())
+        .current_dir(dir)
         .output()
         .map_err(|e| format!("无法运行 cargo metadata：{e}"))?;
     if !out.status.success() {
@@ -169,13 +183,17 @@ pub fn load() -> Result<Workspace, String> {
                 has_bin = true;
             }
         }
-        let dep_crates = p["dependencies"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|d| d["kind"].is_null() && d["path"].is_string())
-            .filter_map(|d| d["name"].as_str().map(String::from))
-            .collect();
+        let path_deps = |want_normal: bool| -> Vec<String> {
+            p["dependencies"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|d| d["path"].is_string() && d["kind"].is_null() == want_normal)
+                .filter_map(|d| d["name"].as_str().map(String::from))
+                .collect()
+        };
+        let dep_crates = path_deps(true);
+        let dev_dep_crates = path_deps(false);
         rooms.push(Room {
             crate_name: p["name"].as_str().unwrap_or_default().to_string(),
             layer,
@@ -185,6 +203,7 @@ pub fn load() -> Result<Workspace, String> {
             lib_src,
             has_bin,
             dep_crates,
+            dev_dep_crates,
         });
     }
     let order = |r: &Room| config.layers.iter().position(|l| *l == r.layer);

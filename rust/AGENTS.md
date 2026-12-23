@@ -27,7 +27,7 @@ core/pricing/
 └── tests/       # 集成测试：只能碰公开接口
 ```
 
-可执行入口（`--bin` 房间）没有 `lib.rs`，用 `src/main.rs`，只做装配和 IO。
+可执行入口（`--bin` 房间）没有 `lib.rs`，用 `src/main.rs`，只做装配和 IO。它的「对外接口」是命令行参数：在 `[package.metadata.room]` 写 `interface = ["src/args.rs"]`，参数一变就会要求更新 `ROOM.md`。
 
 ## 规则
 
@@ -36,15 +36,27 @@ core/pricing/
 | 用别的房间，必须在本房 `Cargo.toml` 的 `[dependencies]` 写 `<crate名>.workspace = true` | 编译器（没写就编译不过） |
 | 只能用对方 `lib.rs` 导出的东西 | 编译器（私有模块外部看不到） |
 | 房间之间不能循环依赖 | Cargo |
-| 依赖方向只能沿 `layers` 往后指：`app` 可以用 `core`，`core` 不能用 `app` | `cargo xtask check` |
+| 依赖方向只能沿 `layers` 往后指：`app` 可以用 `core`，`core` 不能用 `app`（`[dev-dependencies]`、`[build-dependencies]` 一样算） | `cargo xtask check` |
 | `lib.rs` 只放私有 `mod` 和 `pub use`，不准 `pub mod`、不准写实现 | `cargo xtask check` |
-| 不准用 `#[path]` 跨目录引用源码 | `cargo xtask check` |
+| 不准用 `#[path]`；`include!` / `include_str!` / `include_bytes!` 不能指出本房间（`src/`、`tests/` 都扫） | `cargo xtask check` |
 | `ROOM.md` ≤ 600 个非空白字符、≤ 2 KB，不能留「待填写」 | `cargo xtask check` |
 | **对外接口变了，`ROOM.md` 必须跟着改**，然后 `cargo xtask lock` | `cargo xtask check` |
-| `MAP.md` 必须是最新的（`cargo xtask map` 生成，不要手改） | `cargo xtask check` |
+| `MAP.md` 必须是最新的（`cargo xtask map` 生成，不要手改，记得一起 `git add`） | `cargo xtask check` |
+| 不准提交真 Key（`sk-`、`ghp_`、`AKIA`、私钥……）和 `.env`、`*.pem` 等密钥文件 | `cargo xtask check` |
 | 对外接口要写 `///` 文档注释 | `missing_docs` lint |
 
-「对外接口变了」指公开函数签名、公开类型、公开字段、公开方法、`pub use` 有变化。改函数体、改私有代码、改注释都不算，不用动 `ROOM.md`。
+「对外接口变了」指 `lib.rs` 导出的东西（以及它们签名里用到的公开类型、公开字段、公开方法、相关 trait impl）有变化，或者 `interface` 里声明的文件变了。改函数体、改私有代码、改注释、加没导出的 `pub fn` 都不算。
+
+## 提交
+
+`cargo xtask hooks` 装好后，每次 `git commit` 会把**暂存区**导出到临时目录再体检：`git add -p` 只暂存一部分时，检查的就是真正要提交的内容。门禁不会替你改文件或 `git add`；`MAP.md` 过期就运行 `cargo xtask map` 并把它一起暂存。
+
+## 孤儿规则（房间多了会碰到）
+
+一间房是一个 crate，所以不能在第三间房里给「A 房的类型」实现「B 房的 trait」，也不能给别的房间的类型实现 `Display` 这类标准 trait。解法：
+
+- **trait 归谁，impl 就写在谁那里**：通常是 `core` 定义 trait，`infra` 里的类型去实现它；
+- **包一层 newtype**：`pub struct Shown(pub pricing::Discount);` 然后 `impl Display for Shown`。
 
 ## 常用命令
 

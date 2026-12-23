@@ -2,6 +2,7 @@
 
 use crate::api;
 use crate::map;
+use crate::secrets;
 use crate::ws::{Room, Workspace};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -39,8 +40,10 @@ impl Facts {
 
 pub fn analyze(ws: &Workspace, room: &Room) -> Facts {
     let mut f = Facts::default();
-    let mut parsed = Vec::new();
-    for path in api::rs_files(&room.dir.join("src")) {
+    let src_dir = room.dir.join("src");
+    let mut parsed = Vec::new(); // 只收 src/ 里的文件，用来算接口指纹
+    // 整间房都扫（src/、tests/、benches/、examples/、build.rs），越界引用哪里都不行
+    for path in api::rs_files(&room.dir) {
         let shown = rel(&ws.root, &path);
         let text = match fs::read_to_string(&path) {
             Ok(t) => t,
@@ -49,29 +52,63 @@ pub fn analyze(ws: &Workspace, room: &Room) -> Facts {
                 continue;
             }
         };
-        f.lines += text.lines().count();
-        if text.contains("#[path") {
-            f.errors.push(format!(
-                "{shown} 用了 #[path]：房间之间只能通过 Cargo 依赖互相使用"
-            ));
+        let in_src = path.starts_with(&src_dir);
+        if in_src {
+            f.lines += text.lines().count();
+        }
+        for v in api::boundary_violations(&text, &path, &room.dir) {
+            f.errors.push(format!("{shown} {v}"));
         }
         match syn::parse_file(&text) {
-            Ok(file) => parsed.push((path, file)),
+            Ok(file) if in_src => parsed.push((path, file)),
+            Ok(_) => {}
             Err(e) => f.errors.push(format!("{shown} 语法错误：{e}")),
         }
     }
+
+    // 声明为接口的文件（比如命令行参数定义）：整份计入指纹
+    let mut interface = Vec::new();
+    let room_root = api::normalize(&room.dir);
+    for p in room.interface() {
+        let path = api::normalize(&room.dir.join(&p));
+        if !path.starts_with(&room_root) {
+            f.errors
+                .push(format!("metadata.room.interface 里的 `{p}` 指向了房间以外"));
+            continue;
+        }
+        match fs::read_to_string(&path).map(|t| syn::parse_file(&t)) {
+            Ok(Ok(file)) => interface.push(api::file_tokens(&file)),
+            Ok(Err(e)) => f
+                .errors
+                .push(format!("metadata.room.interface 里的 `{p}` 语法错误：{e}")),
+            Err(_) => f
+                .errors
+                .push(format!("metadata.room.interface 里的 `{p}` 不存在")),
+        }
+    }
+
+    let mut lib_file = None;
     if let Some(lib) = &room.lib_src {
         let lib = fs::canonicalize(lib).unwrap_or_else(|_| lib.clone());
-        let found = parsed
+        lib_file = parsed
             .iter()
-            .find(|(p, _)| fs::canonicalize(p).is_ok_and(|p| p == lib));
-        if let Some((_, file)) = found {
+            .find(|(p, _)| fs::canonicalize(p).is_ok_and(|p| p == lib))
+            .map(|(_, file)| file);
+        if let Some(file) = lib_file {
             f.exports = api::exports(file);
             let (e, w) = api::facade_rules(file);
             f.errors.extend(e);
             f.warnings.extend(w);
         }
-        f.api = api::fingerprint(parsed.iter().map(|(_, file)| file));
+    } else if room.has_bin && interface.is_empty() {
+        f.warnings.push(
+            "可执行房间建议在 metadata.room 写 interface = [\"src/args.rs\"]（定义命令行参数的文件），参数变了才会提醒更新 ROOM.md"
+                .into(),
+        );
+    }
+    if room.lib_src.is_some() || !interface.is_empty() {
+        let files: Vec<&syn::File> = parsed.iter().map(|(_, file)| file).collect();
+        f.api = api::fingerprint(lib_file, &files, &interface);
     }
     f.doc = fs::read_to_string(room.dir.join("ROOM.md")).ok();
     f
@@ -86,7 +123,8 @@ pub struct Report {
     pub warnings: Vec<String>,
 }
 
-pub fn check(ws: &Workspace, facts: &[Facts]) -> Report {
+/// `use_git`：在真实工作区里用 git 列文件（跳过已忽略的本地 .env）；暂存区快照里传 false。
+pub fn check(ws: &Workspace, facts: &[Facts], use_git: bool) -> Report {
     let cfg = &ws.config;
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
@@ -161,13 +199,19 @@ pub fn check(ws: &Workspace, facts: &[Facts]) -> Report {
         }
 
         // 3. 依赖方向（跨房引用本身由编译器把关：没写进 Cargo.toml 的房间根本用不了）
+        //    dev / build 依赖同样算：测试里反向依赖上层，一样会把层次搞乱
         let mine = ws.layer_index(&room.layer);
-        for dep in &room.dep_crates {
+        let all_deps = room.dep_crates.iter().map(|d| (d, "")).chain(
+            room.dev_dep_crates
+                .iter()
+                .map(|d| (d, "（dev/build 依赖）")),
+        );
+        for (dep, note) in all_deps {
             if let Some(d) = ws.room_by_crate(dep)
                 && ws.layer_index(&d.layer) < mine
             {
                 errors.push(format!(
-                    "{tag} 反向依赖：`{}` 层不能依赖 `{}` 层的 {}（方向见根 Cargo.toml 的 layers）",
+                    "{tag} 反向依赖{note}：`{}` 层不能依赖 `{}` 层的 {}（方向见根 Cargo.toml 的 layers）",
                     room.layer,
                     d.layer,
                     d.tag()
@@ -222,8 +266,13 @@ pub fn check(ws: &Workspace, facts: &[Facts]) -> Report {
         .unwrap_or_default()
         .replace("\r\n", "\n");
     if want != have {
-        errors.push(format!("{MAP_FILE} 过期：运行 cargo xtask map"));
+        errors.push(format!(
+            "{MAP_FILE} 过期：运行 cargo xtask map，并把 {MAP_FILE} 一起提交"
+        ));
     }
+
+    // 7. 密钥：真 Key 和密钥文件不准进仓库
+    errors.extend(secrets::scan(&ws.root, use_git));
 
     Report { errors, warnings }
 }

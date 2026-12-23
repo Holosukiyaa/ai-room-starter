@@ -33,10 +33,10 @@ cargo xtask new app/server --id A1 --title "HTTP 入口" --bin
 | 房间护照 | `[package.metadata.room]`：id / title / summary / division | xtask |
 | 速读卡 | `ROOM.md`，≤ 600 字 | xtask |
 | 全景地图 | `MAP.md`，自动生成：房间、依赖、导出的接口、mermaid 依赖图 | xtask |
-| 防文档过期 | 对外接口指纹（只看签名）写进 `rooms.lock`，接口变了必须改 `ROOM.md` | xtask |
+| 防文档过期 | 对外接口指纹写进 `rooms.lock`：从 `lib.rs` 的导出出发，只看签名；可执行房间用 `interface` 声明参数文件。接口变了必须改 `ROOM.md` | xtask |
 | 分层 | 根 `Cargo.toml` 的 `layers`，依赖只能往后指 | xtask |
 
-**为什么不用正则扫 import**：Rust 的 crate 边界本身就是最硬的门禁。`code` 想偷偷引用别的房间，编译直接失败，没有任何绕过的写法。xtask 只管编译器管不到的事：分层方向、门面纯度、文档和地图。
+**为什么不用正则扫 import**：Rust 的 crate 边界本身就是最硬的门禁。没声明的房间、别人的私有模块，编译直接失败。编译器管不到的只有「按文件路径把别人的源码抄进来」：`#[path]` 和 `include!`。xtask 按 token 扫描把这两个口子堵上（注释、字符串不会误报，藏在其他宏参数里的也能找到），再管分层方向、门面纯度、文档、地图和密钥。
 
 **为什么文档只在接口变化时才拦**：每改一行就要求改文档，AI 会学会随手往 `ROOM.md` 里加空格交差。现在只有公开签名、公开类型或导出变了才拦，次数少，每次都值得认真改。
 
@@ -62,7 +62,7 @@ cargo xtask new app/server --id A1 --title "HTTP 入口" --bin
 | `cargo xtask map` | 刷新 `MAP.md` |
 | `cargo xtask check` | 体检，只读，CI 用 |
 | `cargo xtask lock [--force]` | 写好 `ROOM.md` 后登记指纹；接口变了但文档没改时会拒绝 |
-| `cargo xtask gate` | pre-commit 用：自动刷新地图 + 体检 + fmt 检查 |
+| `cargo xtask gate` | pre-commit 用：检查暂存区快照（体检 + 密钥扫描 + fmt），不会替你改文件或 `git add` |
 | `cargo xtask hooks` | 安装 pre-commit 钩子 |
 | `cargo xtask ci` | fmt + 体检 + clippy + 全量测试 |
 

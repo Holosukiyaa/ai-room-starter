@@ -25,24 +25,31 @@ myapp/core/pricing/
 └── tests/        # 本房测试，可以直接测自己的私有模块
 ```
 
-可执行房间（`--main`）的 `__init__.py` 写 `__all__: list[str] = []`，入口放在 `__main__.py`，用 `python -m myapp.app.<名字>` 运行。
+可执行房间（`--main`）的 `__init__.py` 写 `__all__: list[str] = []`，入口放在 `__main__.py`，用 `python -m myapp.app.<名字>` 运行。它的「对外接口」是命令行参数：参数定义放进 `_args.py`，在 `room.toml` 写 `interface = ["_args.py"]`，参数一变就会要求更新 `ROOM.md`。
 
 ## 规则（全部由 `python tools/rooms.py check` 把关）
 
 | 规则 | 说明 |
 |---|---|
 | 跨房只能走大门 | 只能 `from myapp.core.pricing import total` 或 `from myapp.core import pricing`；`myapp.core.pricing._calc` 这种直接引用内部模块会被拦 |
-| 只能用对方 `__all__` 里的名字 | `from myapp.core.pricing import _helper`、`pricing._helper` 都会被拦 |
-| 不准动态导入 | 房间里禁止 `importlib.import_module`、`__import__`、`eval`、`exec`、`sys.modules`、`sys.path` |
-| 连接对账 | 代码里用到的房间必须写进 `room.toml` 的 `depends`，反之亦然 |
+| 只能用对方 `__all__` 里的名字 | `from myapp.core.pricing import _helper`、`pricing._helper`、`getattr(pricing, "_helper")`、`p = pricing; p._helper` 都会被拦 |
+| 不准动态导入 | 房间里禁止导入 `importlib`、`runpy`、`pkgutil`、`builtins` 等模块，禁止 `__import__`、`eval`、`exec`，禁止碰 `sys.modules` / `sys.path`（含 `import sys as s`、`from sys import path`） |
+| 连接对账 | 代码里（含 `tests/`）用到的房间必须写进 `room.toml` 的 `depends`，反之亦然 |
 | 依赖方向 | 只能沿 `layers` 往后指：`app` 可以用 `core`，`core` 不能用 `app` |
 | 不准循环依赖 | A → B → A 直接阻断 |
 | 大门要纯 | `__init__.py` 只放相对导入和 `__all__`，不写实现 |
 | 速读卡 | `ROOM.md` ≤ 600 个非空白字符、≤ 2 KB，不能留「待填写」 |
 | **接口变了，`ROOM.md` 必须跟着改** | 然后 `python tools/rooms.py lock` |
-| `MAP.md` 必须是最新的 | `python tools/rooms.py map` 生成，不要手改 |
+| `MAP.md` 必须是最新的 | `python tools/rooms.py map` 生成，不要手改，记得一起 `git add` |
+| 不准提交密钥 | 真 Key（`sk-`、`ghp_`、`AKIA`、私钥……）和 `.env`、`*.pem` 等文件会被拦；模板请命名为 `.env.example` |
 
-「接口变了」指导出名字、函数签名、类的公开方法和字段有变化。改函数体、改私有代码、改文档字符串都不算，不用动 `ROOM.md`。
+「接口变了」指导出名字、函数签名、类的公开方法和字段有变化，或者 `interface` 里声明的文件变了。改函数体、改私有代码、改文档字符串、加没导出的公开函数都不算，不用动 `ROOM.md`。
+
+这些规则防的是「顺手越界」，不是恶意绕过：把模块对象当参数到处传这类写法，静态检查拦不住。遇到这种需求，请改成在对方 `__all__` 里正式导出。
+
+## 提交
+
+`python tools/rooms.py hooks` 装好后，每次 `git commit` 会把**暂存区**导出到临时目录再体检：`git add -p` 只暂存一部分时，检查的就是真正要提交的内容。门禁不会替你改文件或 `git add`；`MAP.md` 过期就运行 `python tools/rooms.py map` 并把它一起暂存。
 
 ## 常用命令
 

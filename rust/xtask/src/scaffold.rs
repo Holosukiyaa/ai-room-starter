@@ -3,6 +3,7 @@
 use crate::check::{self, PLACEHOLDER};
 use crate::ws;
 use std::fs;
+use std::path::Path;
 
 const RESERVED: &[&str] = &[
     "core",
@@ -25,7 +26,7 @@ publish.workspace = true
 [package.metadata.room]
 id = "{ID}"
 title = "{TITLE}"
-summary = "{SUMMARY}"
+summary = "{SUMMARY}"{EXTRA_META}
 
 [package.metadata.room.division]
 why = "{P}：为什么要单独拆成一间房"
@@ -90,38 +91,82 @@ fn fill(t: &str, name: &str, id: &str, title: &str, summary: &str) -> String {
         .replace("{P}", PLACEHOLDER)
 }
 
-/// 改写根 Cargo.toml 里单行的 `members = [...]`。
-fn edit_members(text: &str, mut f: impl FnMut(&mut Vec<String>)) -> Result<String, String> {
-    let mut out = Vec::new();
-    let mut done = false;
-    for line in text.lines() {
-        let t = line.trim_start();
-        if !done && t.starts_with("members") && t.contains('[') && t.contains(']') {
-            let inner = &t[t.find('[').unwrap() + 1..t.rfind(']').unwrap()];
-            let mut m: Vec<String> = inner
-                .split(',')
-                .map(|s| s.trim().trim_matches('"').to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            f(&mut m);
-            let list: Vec<String> = m.iter().map(|s| format!("\"{s}\"")).collect();
-            out.push(format!("members = [{}]", list.join(", ")));
-            done = true;
-        } else {
-            out.push(line.to_string());
+/// 改写根 Cargo.toml [workspace] 里的 `members = [...]`，单行、多行都支持（保持原来的单行/多行风格）。
+/// 数组里的注释会在改写时丢失。
+pub(crate) fn edit_members(
+    text: &str,
+    mut f: impl FnMut(&mut Vec<String>),
+) -> Result<String, String> {
+    let missing = || "根 Cargo.toml 的 [workspace] 里没找到 `members = [...]`".to_string();
+    // 1. 找到 [workspace] 节里的 members 键
+    let mut offset = 0;
+    let mut in_ws = false;
+    let mut key_at = None;
+    for line in text.split_inclusive('\n') {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_ws = t == "[workspace]";
+        } else if in_ws {
+            let rest = t.strip_prefix("members").map(str::trim_start);
+            if rest.is_some_and(|r| r.starts_with('=')) {
+                key_at = Some(offset + line.find("members").unwrap_or(0));
+                break;
+            }
         }
+        offset += line.len();
     }
-    if !done {
-        return Err("根 Cargo.toml 里没找到单行的 `members = [...]`".into());
+    let key_at = key_at.ok_or_else(missing)?;
+    let open = key_at + text[key_at..].find('[').ok_or_else(missing)?;
+    // 2. 找匹配的 ]，跳过字符串和 # 注释
+    let bytes = text.as_bytes();
+    let (mut i, mut close, mut items) = (open + 1, None, Vec::new());
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                items.push(text[start..i.min(text.len())].to_string());
+            }
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b']' => {
+                close = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
     }
-    Ok(out.join("\n") + "\n")
+    let close = close.ok_or_else(missing)?;
+    let multiline = text[open..close].contains('\n');
+    f(&mut items);
+    let quoted: Vec<String> = items.iter().map(|s| format!("\"{s}\"")).collect();
+    let body = if multiline {
+        format!(
+            "[\n{}\n]",
+            quoted
+                .iter()
+                .map(|q| format!("    {q},"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    } else {
+        format!("[{}]", quoted.join(", "))
+    };
+    Ok(format!("{}{}{}", &text[..open], body, &text[close + 1..]))
 }
 
 fn toml_str(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-pub fn new_room(args: &[String]) -> Result<(), String> {
+pub fn new_room(root: &Path, args: &[String]) -> Result<(), String> {
     const USAGE: &str = "用法：cargo xtask new <层>/<名字> --id <编号> --title <中文名> [--summary <一句话>] [--bin]";
     let (mut spec, mut id, mut title, mut summary, mut bin) = (None, None, None, None, false);
     let mut it = args.iter();
@@ -141,7 +186,7 @@ pub fn new_room(args: &[String]) -> Result<(), String> {
     let (layer, name) = spec.split_once('/').ok_or(USAGE)?;
     let summary = summary.unwrap_or_else(|| format!("{PLACEHOLDER}：一句话说明本房负责什么。"));
 
-    let w = ws::load()?;
+    let w = ws::load_at(root)?;
     if !w.config.layers.iter().any(|l| l == layer) {
         return Err(format!(
             "层 `{layer}` 不在根 Cargo.toml 的 layers 里（现有：{}）。新加一层：把它写进 layers，并在 workspace.members 加上 \"{layer}/*\"",
@@ -188,7 +233,12 @@ pub fn new_room(args: &[String]) -> Result<(), String> {
     }
 
     let (t, s) = (toml_str(&title), toml_str(&summary));
-    let f = |tpl: &str| fill(tpl, name, &id, &t, &s);
+    let extra = if bin {
+        "\ninterface = [\"src/main.rs\"] # 可执行房间的对外接口（拆出参数文件后改成 [\"src/args.rs\"]）"
+    } else {
+        ""
+    };
+    let f = |tpl: &str| fill(tpl, name, &id, &t, &s).replace("{EXTRA_META}", extra);
     let write = |rel: &str, body: String| -> Result<(), String> {
         let p = dir.join(rel);
         fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -215,7 +265,7 @@ pub fn new_room(args: &[String]) -> Result<(), String> {
     }
     fs::write(&root_toml_path, root_toml).map_err(|e| e.to_string())?;
 
-    crate::cmd_map()?;
+    crate::cmd_map(root)?;
     let shown = format!("{layer}/{name}");
     println!("已创建 {id} {title}（{shown}）。接下来：");
     println!(
@@ -230,12 +280,11 @@ pub fn new_room(args: &[String]) -> Result<(), String> {
 }
 
 /// 从模板开新项目：改名，可选删掉示例房间。
-pub fn init(args: &[String]) -> Result<(), String> {
+pub fn init(root: &Path, args: &[String]) -> Result<(), String> {
     const USAGE: &str =
         "用法：cargo xtask init <项目名> [--clean]   （--clean 会删掉示例房间 C1、A1）";
     let name = args.iter().find(|a| !a.starts_with("--")).ok_or(USAGE)?;
     let clean = args.iter().any(|a| a == "--clean");
-    let root = ws::root();
     let path = root.join("Cargo.toml");
     let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     // 删掉的层目录不存在时，`core/*` 这样的 glob 会让 cargo 报错，所以一起从 members 里拿掉。
@@ -269,7 +318,7 @@ pub fn init(args: &[String]) -> Result<(), String> {
         }
         let _ = fs::remove_file(root.join(check::LOCK_FILE));
     }
-    crate::cmd_map()?;
+    crate::cmd_map(root)?;
     println!(
         "项目已命名为 `{name}`{}。",
         if clean {
