@@ -1,0 +1,3 @@
+#!/bin/sh
+# 由 cargo xtask hooks 安装：提交前跑房间门禁。
+exec cargo xtask gate

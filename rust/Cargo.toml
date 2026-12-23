@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+# 每个房间就是一个 crate，路径固定为 <层>/<房间名>。新加一层时，这里和下面的 layers 都要加。
+members = ["core/*", "app/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.metadata.rooms]
+project = "ai-room-rs"
+# 依赖方向：只能从前面的层指向后面的层（或同层）。app → core 可以，core → app 会被拦。
+layers = ["app", "core"]
+layer_labels = { app = "应用入口：CLI / HTTP / UI，负责装配和 IO", core = "核心业务：纯逻辑，不碰 IO" }
+max_doc_chars = 600   # ROOM.md 非空白字符上限
+max_doc_bytes = 2048  # ROOM.md 字节上限
+max_room_lines = 1200 # 单房 src/ 行数黄灯线
+
+[workspace.dependencies]
+# rooms:begin（cargo xtask new 会在这里登记新的库房间，别的房间用 `<名字>.workspace = true` 引用）
+pricing = { path = "core/pricing" }
+# rooms:end
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn" # 私有模块里的 pub 没被导出就提醒，逼接口保持最小
+missing_docs = "warn"    # 对外接口必须有文档注释，AI 读 lib.rs 就能看懂
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"

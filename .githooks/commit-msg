@@ -1,3 +1,0 @@
-#!/bin/sh
-set -e
-PYTHONUTF8=1 python -B tools/sync_loop.py hook-commit-msg "$1"

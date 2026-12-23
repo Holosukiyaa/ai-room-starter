@@ -1,0 +1,20 @@
+[package]
+name = "pricing"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[package.metadata.room]
+id = "C1"
+title = "计价规则"
+summary = "校验金额和折扣，算出折后总价。纯函数，不碰 IO。"
+
+[package.metadata.room.division]
+why = "计价规则会被 CLI、HTTP 等多个入口复用，必须和交互层分开。"
+owns = "金额校验、折扣率校验、汇总与两位小数取整。"
+not_owns = "参数解析和结果展示归 A1 命令行入口。"
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,31 +1,5 @@
-# Secrets & local runtime state (never commit)
-*.env
-!*.env.example
-local.env
-*_ed25519
-*.pem
-*.key
-*.local.json
-
-# Runtime artifacts & caches
+target/
 __pycache__/
 *.py[cod]
-.pytest_cache/
-node_modules/
-dist/
-build/
-out/
-target/
-runs_root/
-demo_artifacts/
-*-runs/
-*-instances/
-*-exports/
-*.db
-*.sqlite3
-
-# Editor / OS junk
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
+.ruff_cache/
+.venv/

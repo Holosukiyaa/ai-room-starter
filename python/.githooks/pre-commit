@@ -1,0 +1,4 @@
+#!/bin/sh
+# 由 python tools/rooms.py hooks 安装：提交前跑房间门禁。
+if command -v python >/dev/null 2>&1; then PY=python; else PY=python3; fi
+exec "$PY" tools/rooms.py gate

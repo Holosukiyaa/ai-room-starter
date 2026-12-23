@@ -1,60 +1,51 @@
-# AI-Room Starter — 薄契约浅树房间式开发骨架
+# AI-Room Starter — 房间式开发骨架
 
-基于 `CF-Relay-Opt` 的房间式可观测思想与数学最优解抽离出的**零依赖、跨语言（Python / TypeScript / JavaScript / Rust）启动骨架**。
+从零开一个**让 AI 好接手**的项目。每个功能模块是一间「房间」，每间房有三样东西：
 
-相比原版重型框架，本骨架做了三项针对性优化：
-- **压薄胶水税**：用薄导出门面 + 静态边界扫描取代厚重透传层（目标 `ports/` 占比 ≤ 15%）；
-- **按字数卡文档**：`docs/room.md` 硬卡 ≤ 600 字 / 2 KB，彻底防止长段落绕过；
-- **极速本地门禁**：用几 KB 的自动生成 `MAP.md` 替代 MB 级前端数据打包，本地提交门禁秒级完成。
+- **大门**：唯一的对外接口文件。读完它就知道这间房能干什么。
+- **私有实现**：别的房间碰不到。
+- **速读卡** `ROOM.md`：600 字以内，写清职责、流程、例子和边界。
 
----
+根目录有一份自动生成的 `MAP.md`，列出全部房间、依赖和对外接口。AI 先读地图，再进房间，两跳就能定位到要改的代码，不用全仓 grep。
 
-## 30 秒开启一个新项目
+## 选一个模板
 
-### 1. 克隆或复制本骨架作为你的新项目
-```powershell
-git clone https://github.com/Holosukiyaa/ai-room-starter.git my-new-project
-Set-Location my-new-project
-Remove-Item -Recurse -Force .git
-git init
+| | [rust/](rust/) | [python/](python/) |
+|---|---|---|
+| 一间房是 | 一个 crate | 一个包 |
+| 大门 | `src/lib.rs`（只放私有 `mod` + `pub use`） | `__init__.py`（只放相对导入 + `__all__`） |
+| 边界谁守 | **编译器**：没声明的依赖、私有模块都用不了 | `tools/rooms.py` 用 AST 逐行核对，堵上 importlib、`sys.modules` 等绕过写法 |
+| 连接声明 | 房间 `Cargo.toml` 的 `[dependencies]` | 房间 `room.toml` 的 `depends`，和真实 import 双向对账 |
+| 施工工具 | `cargo xtask <命令>` | `python tools/rooms.py <命令>`（单文件，只用标准库） |
+| 依赖 | 只要 Rust 工具链 | 只要 Python 3.11+ |
+
+两个模板的规则和命令一一对应：`init`、`new`、`map`、`check`、`lock`、`gate`、`hooks`、`ci`。
+
+## 30 秒开新项目
+
+```bash
+git clone --depth 1 https://github.com/Holosukiyaa/ai-room-starter
+cp -r ai-room-starter/rust my-app        # 或 ai-room-starter/python
+cd my-app && git init
 ```
 
-### 2. 安装 Git 守门钩子
-```powershell
-python -B tools/sync_loop.py install-hooks
-```
+后面的步骤见各模板的 README：[rust/README.md](rust/README.md) · [python/README.md](python/README.md)。
 
-### 3. 改配置 & 建你的第一间真实房间
-1. 打开 `arch.policy.json`，按需修改 `project_name`、`roots`（建议 2～4 个顶层域，如 `core` / `app` / `infra`）和 `sync_loop.fast_test_command`。
-2. 删掉示例房 `core/example_calc`、`app/example_cli`（或直接参考它们改名），用脚手架一键建新房：
-   ```powershell
-   python -B tools/new_room.py --root core --name auth --id C1 --title "身份认证" --lang py
-   python -B tools/new_room.py --root app  --name api  --id A1 --title "接口入口" --lang py
-   ```
-   > 支持 `--lang py` / `ts` / `js` / `rs`（Rust 项目只需在 `src/lib.rs` 里用 `#[path = "../<root>/<name>/ports/entry.rs"] pub mod <name>;` 挂载）。
+开新对话时对 AI 说一句就行：
 
-### 4. 让 AI 读 `AGENTS.md` 和 `MAP.md` 直接开干
-开始新对话时只需告诉 AI：
-> “先读 `AGENTS.md` 和 `MAP.md`，按仓库的房间规范开发，改完跑 `python -B tools/check.py --write-map`。”
+> 先读 `AGENTS.md` 和 `MAP.md`，按房间规范开发，改完跑体检。
 
----
+## 两个模板都会拦什么
 
-## 目录一览
+| 规则 | 级别 |
+|---|---|
+| 跨房只能走对方大门，只能用对方导出的名字 | 阻断 |
+| 用到的房间必须声明；不能循环依赖 | 阻断 |
+| 依赖方向只能沿分层往后指（`app` → `core`，反过来不行） | 阻断 |
+| 大门只做导出，不写实现 | 阻断 |
+| `ROOM.md` ≤ 600 字，不能留模板占位 | 阻断 |
+| **对外接口变了，`ROOM.md` 必须跟着改**（改函数体、私有代码、注释不算） | 阻断 |
+| `MAP.md` 必须是最新的（提交钩子会自动刷新） | 阻断 |
+| 单房代码超过 1200 行 | 黄灯 |
 
-```text
-ai-room-starter/
-├── AGENTS.md           # 给 AI 看的开机协议与 7 项标准
-├── MAP.md              # 自动生成的全景地图（AI 第一跳入口）
-├── arch.policy.json    # 7 项数值阈值、域定义、例外登记与快测命令
-├── .githooks/          # pre-commit（体检+隔离+快测）与 commit-msg（零口子文档同步）
-├── core/               # 示例顶层域 1：核心业务逻辑
-│   └── example_calc/   # 示例房 C1（ports/ + code/ + docs/）
-├── app/                # 示例顶层域 2：应用入口编排
-│   └── example_cli/    # 示例房 A1（通过 ports/ 调 C1 的 ports/）
-├── tests/              # 极速冒烟单元测试
-└── tools/
-    ├── check.py        # 7 项指标体检 + MAP.md 生成器（仅用 Python 标准库）
-    ├── new_room.py     # 一键创建新房间脚手架
-    ├── sync_loop.py    # Git Hooks 与提交门禁核心引擎
-    └── doc_baseline.json
-```
+> 旧版多语言骨架（Python 脚本扫描 py/ts/js/rs）保留在 tag [`v1-multilang`](https://github.com/Holosukiyaa/ai-room-starter/tree/v1-multilang)。

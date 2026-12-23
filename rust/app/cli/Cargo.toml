@@ -1,0 +1,21 @@
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[package.metadata.room]
+id = "A1"
+title = "命令行入口"
+summary = "解析命令行参数，调用 C1 计价，打印结算摘要。"
+
+[package.metadata.room.division]
+why = "把输入解析和输出文案挡在核心逻辑之外，换成 HTTP 入口时 C1 不用动。"
+owns = "参数解析、错误提示、结果排版。"
+not_owns = "金额校验和折扣计算归 C1 计价规则。"
+
+[dependencies]
+pricing.workspace = true
+
+[lints]
+workspace = true

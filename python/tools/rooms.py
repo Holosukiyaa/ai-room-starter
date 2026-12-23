@@ -1,0 +1,1136 @@
+#!/usr/bin/env python3
+"""房间式施工工具（只用标准库，Python >= 3.11）。用法：python tools/rooms.py <命令>，不带参数看帮助。"""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        with contextlib.suppress(OSError, ValueError):
+            _s.reconfigure(encoding="utf-8")
+
+ROOT = Path(__file__).resolve().parents[1]
+PLACEHOLDER = "待填写"  # 出现在 ROOM.md 或 room.toml 里就说明模板还没写完
+LOCK_FILE = "rooms.lock"
+MAP_FILE = "MAP.md"
+ID_RE = re.compile(r"^[A-Z][A-Za-z0-9]{0,7}$")
+NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+BANNED_CALLS = {"__import__", "eval", "exec"}
+BANNED_ATTR_CALLS = {"import_module", "spec_from_file_location", "module_from_spec"}
+
+HELP = """
+房间式施工工具 · python tools/rooms.py <命令>
+
+  init <包名> [--clean]                          给项目改名（--clean 删掉示例房间）
+  new <层>/<名字> --id X --title 中文名 [--main]  新建一间房（--main 为可执行入口）
+  map                                            刷新 MAP.md
+  check                                          体检（只读，CI 用）
+  lock [--force]                                 登记接口指纹（改完 ROOM.md 后运行）
+  gate                                           提交前门禁：刷新 MAP.md + 体检（+ ruff）
+  hooks                                          安装 git pre-commit 钩子
+  ci                                             体检 + 全量测试（+ ruff）
+"""
+
+
+class Fail(Exception):
+    pass
+
+
+# ───────────────────────── 配置与房间发现 ─────────────────────────
+
+
+@dataclass
+class Config:
+    project: str
+    package: str
+    layers: list[str]
+    labels: dict[str, str]
+    max_doc_chars: int
+    max_doc_bytes: int
+    max_room_lines: int
+
+
+@dataclass
+class Room:
+    name: str
+    layer: str
+    dir: Path
+    meta: dict
+    meta_error: str = ""
+
+    @property
+    def rel(self) -> str:
+        return self.dir.relative_to(ROOT).as_posix()
+
+    def field(self, key: str) -> str:
+        v = self.meta.get(key)
+        return v.strip() if isinstance(v, str) else ""
+
+    @property
+    def id(self) -> str:
+        return self.field("id")
+
+    @property
+    def title(self) -> str:
+        return self.field("title") or self.name
+
+    @property
+    def tag(self) -> str:
+        return f"[{self.id or '?'} {self.title}]"
+
+    @property
+    def depends(self) -> list[str]:
+        d = self.meta.get("depends", [])
+        return [str(x) for x in d] if isinstance(d, list) else []
+
+
+@dataclass
+class Workspace:
+    config: Config
+    rooms: list[Room]
+
+    def by_name(self, name: str) -> Room | None:
+        return next((r for r in self.rooms if r.name == name), None)
+
+    def at(self, layer: str, name: str) -> Room | None:
+        return next((r for r in self.rooms if r.layer == layer and r.name == name), None)
+
+    def layer_index(self, layer: str) -> int:
+        return self.config.layers.index(layer) if layer in self.config.layers else 10**6
+
+
+def load() -> Workspace:
+    path = ROOT / "pyproject.toml"
+    if not path.is_file():
+        raise Fail(f"找不到 {path}")
+    data = tomllib.loads(path.read_text("utf-8"))
+    c = data.get("tool", {}).get("rooms")
+    if not c or not c.get("layers") or not c.get("package"):
+        raise Fail("pyproject.toml 缺少 [tool.rooms] 的 package / layers")
+    cfg = Config(
+        project=data.get("project", {}).get("name", c["package"]),
+        package=c["package"],
+        layers=list(c["layers"]),
+        labels=dict(c.get("layer_labels", {})),
+        max_doc_chars=int(c.get("max_doc_chars", 600)),
+        max_doc_bytes=int(c.get("max_doc_bytes", 2048)),
+        max_room_lines=int(c.get("max_room_lines", 1200)),
+    )
+    rooms: list[Room] = []
+    for layer in cfg.layers:
+        ldir = ROOT / cfg.package / layer
+        if not ldir.is_dir():
+            continue
+        for d in sorted(p for p in ldir.iterdir() if p.is_dir() and p.name != "__pycache__"):
+            toml = d / "room.toml"
+            if not toml.is_file():
+                continue
+            try:
+                meta, err = tomllib.loads(toml.read_text("utf-8")), ""
+            except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+                meta, err = {}, f"room.toml 解析失败：{e}"
+            rooms.append(Room(d.name, layer, d, meta, err))
+    rooms.sort(key=lambda r: (cfg.layers.index(r.layer), r.id, r.name))
+    return Workspace(cfg, rooms)
+
+
+# ───────────────────────── 读源码 ─────────────────────────
+
+
+@dataclass
+class Facts:
+    lines: int = 0
+    exports: list[str] = field(default_factory=list)
+    has_main: bool = False
+    api: str = ""
+    doc: str | None = None
+    deps: set[str] = field(default_factory=set)  # 实际用到的房间名
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def doc_hash(self) -> str:
+        return sha("".join((self.doc or "").split()))
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def py_files(d: Path) -> list[Path]:
+    return sorted(p for p in d.rglob("*.py") if "__pycache__" not in p.parts)
+
+
+def module_name(path: Path) -> str:
+    parts = list(path.relative_to(ROOT).with_suffix("").parts)
+    if parts[-1] == "__init__":
+        parts.pop()
+    return ".".join(parts)
+
+
+def parse(path: Path, facts: Facts) -> ast.Module | None:
+    try:
+        return ast.parse(path.read_text("utf-8-sig"), filename=str(path))
+    except (SyntaxError, UnicodeDecodeError) as e:
+        facts.errors.append(f"{rel(path)} 解析失败：{e}")
+        return None
+
+
+def rel(p: Path) -> str:
+    try:
+        return p.relative_to(ROOT).as_posix()
+    except ValueError:
+        return str(p)
+
+
+def read_exports(room: Room, facts: Facts) -> ast.Module | None:
+    """读门面 __init__.py：拿到 __all__，并检查门面纯度。"""
+    init = room.dir / "__init__.py"
+    if not init.is_file():
+        facts.errors.append("缺少 __init__.py（房间的对外大门）")
+        return None
+    tree = parse(init, facts)
+    if tree is None:
+        return None
+    imported: list[str] = []
+    found_all = False
+    for i, node in enumerate(tree.body):
+        if i == 0 and isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            continue  # 模块文档字符串
+        if isinstance(node, ast.ImportFrom) and (node.level >= 1 or node.module == "__future__"):
+            if any(a.name == "*" for a in node.names):
+                facts.errors.append("__init__.py 不允许 `import *`：逐个列出导出的名字")
+            if node.module != "__future__":
+                imported += [a.asname or a.name for a in node.names]
+            continue
+        names = _all_names(node)
+        if names is not None:
+            facts.exports, found_all = names, True
+            continue
+        facts.errors.append(
+            f"__init__.py 只放相对导入和 __all__，第 {node.lineno} 行发现了"
+            f"{_kind(node)}：请挪进私有模块（_xxx.py）再从这里导出"
+        )
+    if not found_all:
+        facts.errors.append("__init__.py 必须写 __all__（不导出就写 `__all__: list[str] = []`）")
+    for name in facts.exports:
+        if name not in imported:
+            facts.errors.append(f"__all__ 里的 `{name}` 没有在 __init__.py 里导入")
+    for name in imported:
+        if name not in facts.exports and not name.startswith("_"):
+            facts.warnings.append(f"__init__.py 导入了 `{name}` 但没写进 __all__")
+    return tree
+
+
+def _all_names(node: ast.stmt) -> list[str] | None:
+    if isinstance(node, ast.Assign):
+        targets, value = node.targets, node.value
+    elif isinstance(node, ast.AnnAssign) and node.value is not None:
+        targets, value = [node.target], node.value
+    else:
+        return None
+    if not (len(targets) == 1 and isinstance(targets[0], ast.Name) and targets[0].id == "__all__"):
+        return None
+    if isinstance(value, (ast.List, ast.Tuple)) and all(
+        isinstance(e, ast.Constant) and isinstance(e.value, str) for e in value.elts
+    ):
+        return [e.value for e in value.elts]
+    return None
+
+
+def _kind(node: ast.stmt) -> str:
+    return {
+        ast.FunctionDef: "函数",
+        ast.AsyncFunctionDef: "函数",
+        ast.ClassDef: "类",
+        ast.Import: "import 语句",
+        ast.ImportFrom: "绝对导入",
+        ast.Assign: "赋值",
+        ast.AnnAssign: "赋值",
+    }.get(type(node), "其他语句")
+
+
+def analyze(ws: Workspace, room: Room, exports_of: dict[str, list[str]]) -> Facts:
+    """扫描一间房的全部源码：跨房引用、动态导入、行数。"""
+    pkg = ws.config.package
+    f = Facts()
+    f.exports = exports_of.get(room.name, [])
+    f.has_main = (room.dir / "__main__.py").is_file()
+    for path in py_files(room.dir):
+        text_lines = path.read_text("utf-8-sig", errors="replace").splitlines()
+        if "tests" not in path.relative_to(room.dir).parts:
+            f.lines += len(text_lines)
+        tree = parse(path, f)
+        if tree is None:
+            continue
+        mod = module_name(path)
+        package = mod if path.name == "__init__.py" else mod.rpartition(".")[0]
+        where = rel(path)
+        bound: dict[str, Room] = {}  # 本文件里绑定到其他房间的名字
+
+        def classify(
+            dotted: str, line: int, where: str = where
+        ) -> tuple[Room | None, list[str]] | None:
+            """返回 (房间, 房间之后的路径)；不是本包的模块返回 None。"""
+            parts = dotted.split(".")
+            if parts[0] != pkg:
+                return None
+            if len(parts) < 3:
+                return (None, parts)
+            target = ws.at(parts[1], parts[2])
+            if target is None:
+                f.errors.append(f"{where}:{line} 导入了不存在的房间 `{'.'.join(parts[:3])}`")
+                return (None, [])
+            return (target, parts[3:])
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    c = classify(a.name, node.lineno)
+                    if c is None:
+                        continue
+                    target, rest = c
+                    if target is None:
+                        if rest:
+                            f.errors.append(
+                                f"{where}:{node.lineno} 不要导入整个包或整层（`{a.name}`），直接导入房间"
+                            )
+                        continue
+                    if target is room:
+                        continue
+                    if rest:
+                        f.errors.append(
+                            f"{where}:{node.lineno} 绕过大门：`{a.name}` 是 {target.tag} 的内部模块，"
+                            f"只能 `from {pkg}.{target.layer}.{target.name} import <名字>`"
+                        )
+                    elif a.asname is None:
+                        f.errors.append(
+                            f"{where}:{node.lineno} 请写成 `from {pkg}.{target.layer} import {target.name}` "
+                            f"或 `from {pkg}.{target.layer}.{target.name} import <名字>`"
+                        )
+                    else:
+                        bound[a.asname] = target
+                    f.deps.add(target.name)
+            elif isinstance(node, ast.ImportFrom):
+                raw = "." * node.level + (node.module or "")
+                try:
+                    base = importlib.util.resolve_name(raw, package) if node.level else raw
+                except (ImportError, ValueError):
+                    f.errors.append(f"{where}:{node.lineno} 相对导入越界：`{raw}`")
+                    continue
+                c = classify(base, node.lineno)
+                if c is None:
+                    continue
+                target, rest = c
+                if target is None:
+                    parts = base.split(".")
+                    if len(parts) == 2:  # from pkg.layer import room
+                        for a in node.names:
+                            r = ws.at(parts[1], a.name)
+                            if r is None:
+                                f.errors.append(
+                                    f"{where}:{node.lineno} 导入了不存在的房间 `{base}.{a.name}`"
+                                )
+                            elif r is not room:
+                                bound[a.asname or a.name] = r
+                                f.deps.add(r.name)
+                    elif len(parts) == 1:
+                        f.errors.append(
+                            f"{where}:{node.lineno} 不要导入整层（`from {base} import ...`），直接导入房间"
+                        )
+                    continue
+                if target is room:
+                    continue
+                if rest:
+                    f.errors.append(
+                        f"{where}:{node.lineno} 绕过大门：`{base}` 是 {target.tag} 的内部模块，"
+                        f"只能 `from {pkg}.{target.layer}.{target.name} import <名字>`"
+                    )
+                else:
+                    allowed = exports_of.get(target.name, [])
+                    for a in node.names:
+                        if a.name == "*":
+                            f.errors.append(
+                                f"{where}:{node.lineno} 不要 `import *`，逐个导入 {target.tag} 的接口"
+                            )
+                        elif a.name not in allowed:
+                            f.errors.append(
+                                f"{where}:{node.lineno} `{a.name}` 不是 {target.tag} 的对外接口"
+                                f"（只能用它 __init__.py 里 __all__ 列出的名字）"
+                            )
+                f.deps.add(target.name)
+            elif isinstance(node, ast.Call):
+                fn = node.func
+                if isinstance(fn, ast.Name) and fn.id in BANNED_CALLS:
+                    f.errors.append(
+                        f"{where}:{node.lineno} 房间里禁止 {fn.id}()：跨房引用只能写成普通 import"
+                    )
+                elif isinstance(fn, ast.Attribute) and fn.attr in BANNED_ATTR_CALLS:
+                    f.errors.append(
+                        f"{where}:{node.lineno} 房间里禁止动态导入 {fn.attr}()：跨房引用只能写成普通 import"
+                    )
+            elif (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "sys"
+                and node.attr in ("modules", "path")
+            ):
+                f.errors.append(
+                    f"{where}:{node.lineno} 房间里禁止碰 sys.{node.attr}：跨房引用只能写成普通 import"
+                )
+
+        # 第二遍：通过房间别名访问的属性必须在对方 __all__ 里
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in bound
+            ):
+                target = bound[node.value.id]
+                if node.attr not in exports_of.get(target.name, []):
+                    f.errors.append(
+                        f"{where}:{node.lineno} `{node.value.id}.{node.attr}` 不是 {target.tag} 的对外接口"
+                    )
+    doc = room.dir / "ROOM.md"
+    f.doc = doc.read_text("utf-8-sig") if doc.is_file() else None
+    return f
+
+
+# ───────────────────────── 接口指纹 ─────────────────────────
+
+
+def api_fingerprint(room: Room, init_tree: ast.Module | None, exports: list[str]) -> str:
+    """对外接口指纹：只看导出名字的签名、公开方法和字段；函数体、文档字符串、私有成员不算。"""
+    entries = ["__all__=" + ",".join(sorted(exports))]
+    origin: dict[str, tuple[Path | None, str]] = {}
+    if init_tree is not None:
+        for node in init_tree.body:
+            if isinstance(node, ast.ImportFrom) and node.level >= 1:
+                for a in node.names:
+                    if node.module is None:
+                        origin[a.asname or a.name] = (
+                            _module_file(room.dir, node.level, a.name),
+                            "<module>",
+                        )
+                    else:
+                        origin[a.asname or a.name] = (
+                            _module_file(room.dir, node.level, node.module),
+                            a.name,
+                        )
+    for name in sorted(exports):
+        path, orig = origin.get(name, (None, name))
+        entries.append(f"{name} = {_find_sig(room.dir, path, orig, 0)}")
+    return sha("\n".join(entries))
+
+
+def _module_file(base: Path, level: int, module: str) -> Path | None:
+    d = base
+    for _ in range(level - 1):
+        d = d.parent
+    p = d.joinpath(*module.split("."))
+    if p.with_suffix(".py").is_file():
+        return p.with_suffix(".py")
+    if (p / "__init__.py").is_file():
+        return p / "__init__.py"
+    return None
+
+
+def _find_sig(room_dir: Path, path: Path | None, name: str, depth: int) -> str:
+    if path is None or depth > 5:
+        return "?"
+    if name == "<module>":
+        return "module"
+    try:
+        tree = ast.parse(path.read_text("utf-8-sig"))
+    except (SyntaxError, OSError, UnicodeDecodeError):
+        return "?"
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            return _fn_sig(node)
+        if isinstance(node, ast.ClassDef) and node.name == name:
+            return _class_sig(node)
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == name
+        ):
+            return f"{name}: {ast.unparse(node.annotation)}"
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == name for t in node.targets
+        ):
+            return f"{name} = <value>"
+        if hasattr(ast, "TypeAlias") and isinstance(node, ast.TypeAlias) and node.name.id == name:
+            return ast.unparse(node)
+        if isinstance(node, ast.ImportFrom) and node.level >= 1 and node.module:
+            for a in node.names:
+                if (a.asname or a.name) == name:
+                    nxt = _module_file(path.parent, node.level, node.module)
+                    return _find_sig(room_dir, nxt, a.name, depth + 1)
+    return "?"
+
+
+def _fn_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    deco = "".join(f"@{ast.unparse(d)} " for d in fn.decorator_list)
+    ret = f" -> {ast.unparse(fn.returns)}" if fn.returns else ""
+    kw = "async def" if isinstance(fn, ast.AsyncFunctionDef) else "def"
+    return f"{deco}{kw} {fn.name}({ast.unparse(fn.args)}){ret}"
+
+
+def _is_public(name: str) -> bool:
+    return not name.startswith("_") or (name.startswith("__") and name.endswith("__"))
+
+
+def _class_sig(cls: ast.ClassDef) -> str:
+    deco = "".join(f"@{ast.unparse(d)} " for d in cls.decorator_list)
+    bases = ", ".join([ast.unparse(b) for b in cls.bases] + [ast.unparse(k) for k in cls.keywords])
+    members = []
+    for node in cls.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _is_public(node.name):
+            members.append(_fn_sig(node))
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and _is_public(node.target.id)
+        ):
+            default = " = ..." if node.value is not None else ""
+            members.append(f"{node.target.id}: {ast.unparse(node.annotation)}{default}")
+        elif isinstance(node, ast.Assign):
+            members += [t.id for t in node.targets if isinstance(t, ast.Name) and _is_public(t.id)]
+        elif isinstance(node, ast.ClassDef) and _is_public(node.name):
+            members.append(_class_sig(node))
+    return f"{deco}class {cls.name}({bases}) {{{'; '.join(sorted(members))}}}"
+
+
+# ───────────────────────── 体检 ─────────────────────────
+
+
+def analyze_all(ws: Workspace) -> list[Facts]:
+    pre: dict[str, Facts] = {}
+    trees: dict[str, ast.Module | None] = {}
+    for r in ws.rooms:
+        pre[r.name] = Facts()
+        trees[r.name] = read_exports(r, pre[r.name])
+    exports_of = {name: f.exports for name, f in pre.items()}
+    out = []
+    for r in ws.rooms:
+        f = analyze(ws, r, exports_of)
+        f.errors = pre[r.name].errors + f.errors
+        f.warnings = pre[r.name].warnings + f.warnings
+        f.api = api_fingerprint(r, trees[r.name], f.exports)
+        out.append(f)
+    return out
+
+
+def check(ws: Workspace, facts: list[Facts]) -> tuple[list[str], list[str]]:
+    cfg = ws.config
+    errors: list[str] = []
+    warnings: list[str] = []
+    lock = read_lock()
+    seen_ids: dict[str, str] = {}
+    seen_names: dict[str, str] = {}
+
+    for room, f in zip(ws.rooms, facts, strict=False):
+        tag = room.tag
+        errors += [f"{tag} {e}" for e in f.errors]
+        warnings += [f"{tag} {w}" for w in f.warnings]
+
+        # 1. 房间护照 room.toml
+        if room.meta_error:
+            errors.append(f"{tag} {room.meta_error}")
+            continue
+        for key in ("id", "title", "summary"):
+            if not room.field(key):
+                errors.append(f"{tag} room.toml 的 {key} 不能为空")
+        if room.id:
+            if not ID_RE.match(room.id):
+                errors.append(f"{tag} 房间编号 `{room.id}` 请用大写字母开头的短编号，如 C2、A1")
+            if room.id in seen_ids:
+                errors.append(f"{tag} 房间编号 `{room.id}` 和 {seen_ids[room.id]} 重复")
+            seen_ids[room.id] = room.rel
+        if not NAME_RE.match(room.name):
+            errors.append(f"{tag} 房间目录名 `{room.name}` 请用小写 snake_case")
+        if room.name in seen_names:
+            errors.append(
+                f"{tag} 房间名 `{room.name}` 和 {seen_names[room.name]} 重复（depends 按名字引用，必须全仓唯一）"
+            )
+        seen_names[room.name] = room.rel
+        division = room.meta.get("division", {})
+        for key in ("why", "owns", "not_owns"):
+            v = division.get(key, "") if isinstance(division, dict) else ""
+            if not (isinstance(v, str) and v.strip()):
+                errors.append(
+                    f"{tag} room.toml 的 division.{key} 未填写（why=为什么单独拆 / owns=负责什么 / not_owns=不负责什么）"
+                )
+        if PLACEHOLDER in json.dumps(room.meta, ensure_ascii=False):
+            errors.append(f"{tag} room.toml 还有「{PLACEHOLDER}」，请写完")
+
+        # 2. 速读卡 ROOM.md
+        if f.doc is None:
+            errors.append(f"{tag} 缺少 ROOM.md")
+        else:
+            chars = len("".join(f.doc.split()))
+            size = len(f.doc.encode("utf-8"))
+            if chars == 0:
+                errors.append(f"{tag} ROOM.md 是空的")
+            if chars > cfg.max_doc_chars or size > cfg.max_doc_bytes:
+                errors.append(
+                    f"{tag} ROOM.md 太长（{chars} 字 / {size} B，上限 {cfg.max_doc_chars} 字 / {cfg.max_doc_bytes} B），请精简成速读卡"
+                )
+            if PLACEHOLDER in f.doc:
+                errors.append(f"{tag} ROOM.md 还是模板（含「{PLACEHOLDER}」），请写完四段")
+
+        # 3. 连接对账：真实 import 和 room.toml 的 depends 必须一致
+        declared = set(room.depends)
+        for name in sorted(declared):
+            if ws.by_name(name) is None:
+                errors.append(f"{tag} depends 里的 `{name}` 不是已知房间")
+        for name in sorted(f.deps - declared):
+            errors.append(
+                f"{tag} 用了 {ws.by_name(name).tag}，但 room.toml 的 depends 没写 `{name}`"
+            )
+        for name in sorted(declared - f.deps):
+            if ws.by_name(name) is not None:
+                warnings.append(f"{tag} depends 写了 `{name}` 但代码里没用到")
+
+        # 4. 依赖方向
+        mine = ws.layer_index(room.layer)
+        for name in sorted(declared | f.deps):
+            d = ws.by_name(name)
+            if d is not None and ws.layer_index(d.layer) < mine:
+                errors.append(
+                    f"{tag} 反向依赖：`{room.layer}` 层不能依赖 `{d.layer}` 层的 {d.tag}（方向见 pyproject.toml 的 layers）"
+                )
+
+        # 5. 体量黄灯
+        if f.lines > cfg.max_room_lines and not room.field("waive_size"):
+            warnings.append(
+                f"{tag} 代码已有 {f.lines} 行（> {cfg.max_room_lines}）：考虑按职责拆房；"
+                f'确属高内聚可在 room.toml 写 waive_size = "理由"'
+            )
+
+        # 6. 接口变了，速读卡必须跟上
+        prev = lock.get(room.id)
+        if prev is None:
+            errors.append(f"{tag} 新房间还没登记：写好 ROOM.md 后运行 python tools/rooms.py lock")
+        else:
+            api_changed = prev["api"] != f.api
+            doc_changed = prev["doc"] != f.doc_hash()
+            if api_changed and not doc_changed:
+                errors.append(
+                    f"{tag} 对外接口变了，但 ROOM.md 没动：先更新速读卡，再运行 python tools/rooms.py lock"
+                )
+            elif api_changed:
+                errors.append(
+                    f"{tag} 对外接口和 ROOM.md 都改了：确认速读卡准确后运行 python tools/rooms.py lock"
+                )
+            elif doc_changed:
+                warnings.append(f"{tag} ROOM.md 改了：运行 python tools/rooms.py lock 同步登记")
+
+    # 7. 房间之间不能循环依赖
+    cycle = find_cycle(ws, facts)
+    if cycle:
+        errors.append("循环依赖：" + " → ".join(cycle))
+
+    for rid in lock:
+        if rid not in seen_ids:
+            warnings.append(
+                f"{LOCK_FILE} 里的 {rid} 已不存在：运行 python tools/rooms.py lock 清理"
+            )
+
+    # 8. 不是房间的目录和散落代码
+    for layer in cfg.layers:
+        ldir = ROOT / cfg.package / layer
+        if not ldir.is_dir():
+            continue
+        for p in sorted(ldir.iterdir()):
+            if (
+                p.is_dir()
+                and p.name != "__pycache__"
+                and not (p / "room.toml").is_file()
+                and py_files(p)
+            ):
+                warnings.append(f"{rel(p)} 有代码但没有 room.toml：它不是房间，不受门禁保护")
+            if p.is_file() and p.suffix == ".py" and p.name != "__init__.py":
+                warnings.append(f"{rel(p)} 直接放在层目录下：代码请放进房间")
+
+    # 9. MAP.md 必须是最新的
+    have = (
+        (ROOT / MAP_FILE).read_text("utf-8").replace("\r\n", "\n")
+        if (ROOT / MAP_FILE).is_file()
+        else ""
+    )
+    if render_map(ws, facts) != have:
+        errors.append(f"{MAP_FILE} 过期：运行 python tools/rooms.py map")
+    return errors, warnings
+
+
+def find_cycle(ws: Workspace, facts: list[Facts]) -> list[str]:
+    edges = {
+        r.name: sorted((set(r.depends) | f.deps) & {x.name for x in ws.rooms})
+        for r, f in zip(ws.rooms, facts, strict=False)
+    }
+    state: dict[str, int] = {}
+    stack: list[str] = []
+
+    def dfs(n: str) -> list[str]:
+        state[n] = 1
+        stack.append(n)
+        for m in edges.get(n, []):
+            if state.get(m) == 1:
+                cyc = [*stack[stack.index(m) :], m]
+                return [ws.by_name(x).id or x for x in cyc]
+            if m not in state:
+                found = dfs(m)
+                if found:
+                    return found
+        stack.pop()
+        state[n] = 2
+        return []
+
+    for r in ws.rooms:
+        if r.name not in state:
+            found = dfs(r.name)
+            if found:
+                return found
+    return []
+
+
+def read_lock() -> dict[str, dict[str, str]]:
+    p = ROOT / LOCK_FILE
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text("utf-8"))
+    except json.JSONDecodeError:
+        return {}
+    return {
+        k: {"api": str(v.get("api", "")), "doc": str(v.get("doc", ""))} for k, v in data.items()
+    }
+
+
+def write_lock(entries: dict[str, dict[str, str]]) -> None:
+    text = json.dumps(dict(sorted(entries.items())), ensure_ascii=False, indent=2) + "\n"
+    (ROOT / LOCK_FILE).write_text(text, "utf-8", newline="\n")
+
+
+# ───────────────────────── 地图 ─────────────────────────
+
+
+def render_map(ws: Workspace, facts: list[Facts]) -> str:
+    cfg = ws.config
+    out = [
+        f"# {cfg.project} · 房间地图",
+        "",
+        "> 由 `python tools/rooms.py map` 生成，不要手改。",
+        "> AI 先读这里定位房间，再读该房间的 `ROOM.md` 和 `__init__.py`（= 它的全部对外接口）。",
+        "",
+    ]
+    for layer in cfg.layers:
+        out += [f"## `{layer}/` — {cfg.labels.get(layer, '')}", ""]
+        rows = [(r, f) for r, f in zip(ws.rooms, facts, strict=False) if r.layer == layer]
+        if not rows:
+            out += [
+                f"_暂无房间：`python tools/rooms.py new {layer}/<名字> --id <编号> --title <中文名>`_",
+                "",
+            ]
+            continue
+        out += [
+            "| ID | 房间 | 模块 | 依赖 | 对外接口 | 一句话职责 |",
+            "| :-- | :-- | :-- | :-- | :-- | :-- |",
+        ]
+        for r, f in rows:
+            deps = (
+                ", ".join(
+                    f"`{ws.by_name(d).id}`"
+                    for d in sorted(set(r.depends) | f.deps)
+                    if ws.by_name(d)
+                )
+                or "-"
+            )
+            if f.exports:
+                api = ", ".join(f"`{e}`" for e in f.exports)
+            elif f.has_main:
+                api = f"（可执行入口：`python -m {cfg.package}.{r.layer}.{r.name}`）"
+            else:
+                api = "-"
+            summary = r.field("summary").replace("|", "\\|").replace("\n", " ")
+            out.append(
+                f"| `{r.id}` | {r.title} | `{cfg.package}.{r.layer}.{r.name}` | {deps} | {api} | {summary} |"
+            )
+        out.append("")
+    if ws.rooms:
+        out += ["## 依赖图", "", "```mermaid", "flowchart LR"]
+        out += [f'    {r.id or r.name}["{r.id} {r.title}"]' for r in ws.rooms]
+        for r, f in zip(ws.rooms, facts, strict=False):
+            for d in sorted(set(r.depends) | f.deps):
+                t = ws.by_name(d)
+                if t:
+                    out.append(f"    {r.id or r.name} --> {t.id or t.name}")
+        out += ["```", ""]
+    return "\n".join(out)
+
+
+# ───────────────────────── 命令 ─────────────────────────
+
+
+def cmd_map() -> None:
+    ws = load()
+    text = render_map(ws, analyze_all(ws))
+    p = ROOT / MAP_FILE
+    old = p.read_text("utf-8").replace("\r\n", "\n") if p.is_file() else ""
+    if old != text:
+        p.write_text(text, "utf-8", newline="\n")
+        print(f"已刷新 {MAP_FILE}（{len(ws.rooms)} 间房）")
+    else:
+        print(f"{MAP_FILE} 已是最新")
+
+
+def cmd_check() -> None:
+    t0 = time.perf_counter()
+    ws = load()
+    facts = analyze_all(ws)
+    errors, warnings = check(ws, facts)
+    print(f"=== 房间体检 · {len(ws.rooms)} 间房 ===")
+    for r, f in zip(ws.rooms, facts, strict=False):
+        print(f"  {r.id:<4} {r.title:<10} {r.rel:<28} {f.lines:>5} 行")
+    for e in errors:
+        print(f"[阻断] {e}")
+    for w in warnings:
+        print(f"[黄灯] {w}")
+    secs = time.perf_counter() - t0
+    if errors:
+        raise Fail(f"结论：未通过，{len(errors)} 处阻断")
+    print(f"结论：通过（{len(warnings)} 条黄灯，{secs:.2f}s）")
+
+
+def cmd_lock(force: bool) -> None:
+    ws = load()
+    facts = analyze_all(ws)
+    old = read_lock()
+    refused, entries = [], {}
+    for r, f in zip(ws.rooms, facts, strict=False):
+        if not r.id:
+            refused.append(f"{r.rel} 缺少 room.toml 的 id")
+            continue
+        if f.doc is None:
+            refused.append(f"{r.tag} 缺少 ROOM.md")
+        elif PLACEHOLDER in f.doc:
+            refused.append(f"{r.tag} 的 ROOM.md 还是模板")
+        prev = old.get(r.id)
+        if prev and prev["api"] != f.api and prev["doc"] == f.doc_hash() and not force:
+            refused.append(
+                f"{r.tag} 对外接口变了但 ROOM.md 没改。先更新速读卡；确实不影响说明时用 lock --force"
+            )
+        entries[r.id] = {"api": f.api, "doc": f.doc_hash()}
+    if refused:
+        raise Fail("没有登记：\n  - " + "\n  - ".join(refused))
+    write_lock(entries)
+    print(f"已登记 {len(entries)} 间房到 {LOCK_FILE}")
+
+
+def cmd_gate() -> None:
+    t0 = time.perf_counter()
+    ws = load()
+    text = render_map(ws, analyze_all(ws))
+    p = ROOT / MAP_FILE
+    if (p.read_text("utf-8").replace("\r\n", "\n") if p.is_file() else "") != text:
+        p.write_text(text, "utf-8", newline="\n")
+        subprocess.run(["git", "add", MAP_FILE], cwd=ROOT, check=False)
+        print(f"[gate] 已自动刷新并暂存 {MAP_FILE}")
+    cmd_check()
+    if shutil.which("ruff"):
+        run(["ruff", "check", "."], "ruff check 没过")
+        run(["ruff", "format", "--check", "."], "格式不对：运行 ruff format")
+    print(f"[gate] 通过（{time.perf_counter() - t0:.2f}s）")
+
+
+def cmd_hooks() -> None:
+    hooks = ROOT / ".githooks"
+    hooks.mkdir(exist_ok=True)
+    hook = hooks / "pre-commit"
+    hook.write_text(
+        "#!/bin/sh\n# 由 python tools/rooms.py hooks 安装：提交前跑房间门禁。\n"
+        "if command -v python >/dev/null 2>&1; then PY=python; else PY=python3; fi\n"
+        'exec "$PY" tools/rooms.py gate\n',
+        "utf-8",
+        newline="\n",
+    )
+    hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    r = subprocess.run(["git", "config", "core.hooksPath", ".githooks"], cwd=ROOT, check=False)
+    if r.returncode != 0:
+        raise Fail("git config 失败：请确认当前目录是 git 仓库（先 git init）")
+    print("已启用 .githooks/pre-commit（core.hooksPath = .githooks）")
+
+
+def cmd_ci() -> None:
+    cmd_check()
+    if shutil.which("ruff"):
+        run(["ruff", "check", "."], "ruff check 没过")
+        run(["ruff", "format", "--check", "."], "格式不对：运行 ruff format")
+    else:
+        print("[ci] 没装 ruff，跳过 lint（pip install ruff 或 uv tool install ruff）")
+    pkg = load().config.package
+    run(
+        [sys.executable, "-m", "unittest", "discover", "-s", pkg, "-t", ".", "-p", "test_*.py"],
+        "测试没过",
+    )
+
+
+def run(cmd: list[str], msg: str) -> None:
+    if subprocess.run(cmd, cwd=ROOT, check=False).returncode != 0:
+        raise Fail(msg)
+
+
+# ───────────────────────── 脚手架 ─────────────────────────
+
+ROOM_TOML = """id = "{id}"
+title = "{title}"
+summary = "{summary}"
+depends = []  # 用到的其他房间（目录名），必须和代码里的 import 一致
+
+[division]
+why = "{P}：为什么要单独拆成一间房"
+owns = "{P}：这间房负责什么"
+not_owns = "{P}：哪些事归相邻房间"
+"""
+
+INIT_LIB = '''"""{id} {title} · 对外大门：只放相对导入和 __all__。"""
+
+from ._impl import run
+
+__all__ = ["run"]
+'''
+
+IMPL = '''"""{id} {title} · 内部实现。"""
+
+
+def run() -> str:
+    """本房的对外能力（换成真正的函数和类）。"""
+    raise NotImplementedError("{id} {title}：还没实现")
+'''
+
+TEST_LIB = '''"""只通过公开接口测试 {id}。"""
+
+import unittest
+
+from {module} import run
+
+
+class PublicApiTest(unittest.TestCase):
+    def test_run_is_reachable(self) -> None:
+        with self.assertRaises(NotImplementedError):
+            run()
+'''
+
+INIT_MAIN = '''"""{id} {title} · 可执行房间，不对外导出接口。运行：python -m {module}"""
+
+__all__: list[str] = []
+'''
+
+MAIN = '''"""{id} {title} · 可执行入口：解析输入 ──▶ 调用其他房间 ──▶ 输出。"""
+
+
+def main() -> int:
+    print("{id} {title}：还没实现")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+TEST_MAIN = '''"""{id} 的测试：房间自己的私有模块可以直接测。"""
+
+import unittest
+
+from {module}.__main__ import main
+
+
+class MainTest(unittest.TestCase):
+    def test_main_runs(self) -> None:
+        self.assertEqual(main(), 0)
+'''
+
+ROOM_MD = """# {id} {title}
+
+<!-- {P}：按下面四段写完，然后删掉这一行 -->
+
+**一句话职责**：
+
+**流程**：输入 ──▶ 处理 ──▶ 输出
+
+**例子**：拿本项目的真实数据走一遍。
+
+**边界与雷区**：出错或遇到边界值时会怎样。
+"""
+
+
+def cmd_new(args: list[str]) -> None:
+    usage = "用法：python tools/rooms.py new <层>/<名字> --id <编号> --title <中文名> [--summary <一句话>] [--main]"
+    spec = rid = title = summary = None
+    main = False
+    it = iter(args)
+    for a in it:
+        if a == "--id":
+            rid = next(it, None)
+        elif a == "--title":
+            title = next(it, None)
+        elif a == "--summary":
+            summary = next(it, None)
+        elif a == "--main":
+            main = True
+        elif not a.startswith("--") and spec is None:
+            spec = a
+        else:
+            raise Fail(f"看不懂的参数：{a}\n{usage}")
+    if not (spec and rid and title and "/" in spec):
+        raise Fail(usage)
+    layer, name = spec.split("/", 1)
+    summary = summary or f"{PLACEHOLDER}：一句话说明本房负责什么。"
+    ws = load()
+    cfg = ws.config
+    if layer not in cfg.layers:
+        raise Fail(
+            f"层 `{layer}` 不在 pyproject.toml 的 layers 里（现有：{', '.join(cfg.layers)}）"
+        )
+    if not NAME_RE.match(name) or name in ("tests", "test"):
+        raise Fail(f"房间名 `{name}` 不合适：用小写字母开头的 snake_case")
+    if ws.by_name(name):
+        raise Fail(f"已经有叫 `{name}` 的房间了（房间名全仓唯一）")
+    if not ID_RE.match(rid):
+        raise Fail(f"房间编号 `{rid}` 请用大写字母开头的短编号，如 C2、A1")
+    if any(r.id == rid for r in ws.rooms):
+        raise Fail(f"房间编号 `{rid}` 已被使用")
+    ldir = ROOT / cfg.package / layer
+    d = ldir / name
+    if d.exists():
+        raise Fail(f"{rel(d)} 已存在")
+
+    module = f"{cfg.package}.{layer}.{name}"
+
+    def esc(s):
+        return s.replace("\\", "\\\\").replace('"', '\\"')
+
+    def fill(t, toml=False):
+        return t.format(
+            id=rid,
+            title=esc(title) if toml else title,
+            summary=esc(summary) if toml else summary,
+            module=module,
+            P=PLACEHOLDER,
+        )
+
+    for p in (ROOT / cfg.package, ldir):
+        p.mkdir(parents=True, exist_ok=True)
+        if not (p / "__init__.py").exists():
+            (p / "__init__.py").write_text("", "utf-8")
+    (d / "tests").mkdir(parents=True)
+    files = {
+        "room.toml": fill(ROOM_TOML, toml=True),
+        "ROOM.md": fill(ROOM_MD),
+        "tests/__init__.py": "",
+    }
+    if main:
+        files |= {
+            "__init__.py": fill(INIT_MAIN),
+            "__main__.py": fill(MAIN),
+            "tests/test_main.py": fill(TEST_MAIN),
+        }
+    else:
+        files |= {
+            "__init__.py": fill(INIT_LIB),
+            "_impl.py": fill(IMPL),
+            "tests/test_api.py": fill(TEST_LIB),
+        }
+    for relp, body in files.items():
+        (d / relp).write_text(body, "utf-8", newline="\n")
+    cmd_map()
+    shown = rel(d)
+    print(f"已创建 {rid} {title}（{shown}）。接下来：")
+    print(
+        f"  1. 写 {shown}/room.toml 的 summary 和 division，写 {shown}/ROOM.md（删掉「{PLACEHOLDER}」）"
+    )
+    print("  2. 写实现；要用别的房间：`from <包>.<层> import <房间>` 并把房间名加进 depends")
+    print("  3. python tools/rooms.py lock   # 登记接口指纹")
+    print("  4. python tools/rooms.py check")
+
+
+def cmd_init(args: list[str]) -> None:
+    usage = "用法：python tools/rooms.py init <包名> [--clean]   （--clean 会删掉示例房间 C1、A1）"
+    names = [a for a in args if not a.startswith("--")]
+    clean = "--clean" in args
+    if len(names) != 1 or not names[0].isidentifier() or not NAME_RE.match(names[0]):
+        raise Fail(usage)
+    new = names[0]
+    cfg = load().config
+    old = cfg.package
+    if new != old:
+        if (ROOT / new).exists():
+            raise Fail(f"{new}/ 已存在")
+        (ROOT / old).rename(ROOT / new)
+        pat = re.compile(rf"\b{re.escape(old)}(?=\.|\b)")
+        for p in py_files(ROOT / new):
+            text = p.read_text("utf-8")
+            new_text = pat.sub(new, text)
+            if new_text != text:
+                p.write_text(new_text, "utf-8", newline="\n")
+        pp = ROOT / "pyproject.toml"
+        text = pp.read_text("utf-8")
+        text = re.sub(r'(?m)^name = ".*"$', f'name = "{new}"', text, count=1)
+        text = re.sub(r'(?m)^package = "[^"]*"', f'package = "{new}"', text, count=1)
+        pp.write_text(text, "utf-8", newline="\n")
+    if clean:
+        for d in ("core/pricing", "app/cli"):
+            p = ROOT / new / d
+            if p.exists():
+                shutil.rmtree(p)
+        (ROOT / LOCK_FILE).unlink(missing_ok=True)
+    cmd_map()
+    print(f"项目包名已改为 `{new}`{'，示例房间已删除' if clean else ''}。")
+    print("下一步：python tools/rooms.py new core/<名字> --id C1 --title <中文名>")
+
+
+def main(argv: list[str]) -> int:
+    cmd, rest = (argv[0], argv[1:]) if argv else ("", [])
+    try:
+        if cmd == "init":
+            cmd_init(rest)
+        elif cmd == "new":
+            cmd_new(rest)
+        elif cmd == "map":
+            cmd_map()
+        elif cmd == "check":
+            cmd_check()
+        elif cmd == "lock":
+            cmd_lock("--force" in rest)
+        elif cmd == "gate":
+            cmd_gate()
+        elif cmd == "hooks":
+            cmd_hooks()
+        elif cmd == "ci":
+            cmd_ci()
+        else:
+            print(HELP.strip())
+    except Fail as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    os.chdir(ROOT)
+    raise SystemExit(main(sys.argv[1:]))

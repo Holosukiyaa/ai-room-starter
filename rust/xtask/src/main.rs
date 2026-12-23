@@ -1,0 +1,236 @@
+//! 房间式施工工具。用法：cargo xtask <命令>（不带参数看帮助）。
+
+mod api;
+mod check;
+mod map;
+mod scaffold;
+mod ws;
+
+use std::fs;
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let rest = args.get(1..).unwrap_or(&[]);
+    let result = match args.first().map(String::as_str) {
+        Some("init") => scaffold::init(rest),
+        Some("new") => scaffold::new_room(rest),
+        Some("map") => cmd_map(),
+        Some("check") => cmd_check(),
+        Some("lock") => cmd_lock(rest.iter().any(|a| a == "--force")),
+        Some("gate") => cmd_gate(),
+        Some("hooks") => cmd_hooks(),
+        Some("ci") => cmd_ci(),
+        _ => {
+            println!("{}", HELP.trim());
+            Ok(())
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+const HELP: &str = r#"
+房间式施工工具 · cargo xtask <命令>
+
+  init <项目名> [--clean]                        从模板开新项目（--clean 删掉示例房间）
+  new <层>/<名字> --id X --title 中文名 [--bin]   新建一间房（默认库房间，--bin 为可执行入口）
+  map                                            刷新 MAP.md
+  check                                          体检（只读，CI 用）
+  lock [--force]                                 登记接口指纹（改完 ROOM.md 后运行）
+  gate                                           提交前门禁：刷新 MAP.md + 体检 + fmt 检查
+  hooks                                          安装 git pre-commit 钩子
+  ci                                             fmt + 体检 + clippy + 全量测试
+"#;
+
+pub(crate) fn cmd_map() -> Result<(), String> {
+    let w = ws::load()?;
+    let facts = check::analyze_all(&w);
+    let text = map::render(&w, &facts);
+    let path = w.root.join(check::MAP_FILE);
+    let old = fs::read_to_string(&path)
+        .unwrap_or_default()
+        .replace("\r\n", "\n");
+    if old != text {
+        fs::write(&path, &text).map_err(|e| e.to_string())?;
+        println!("已刷新 {}（{} 间房）", check::MAP_FILE, w.rooms.len());
+    } else {
+        println!("{} 已是最新", check::MAP_FILE);
+    }
+    Ok(())
+}
+
+fn cmd_check() -> Result<(), String> {
+    let t0 = Instant::now();
+    let w = ws::load()?;
+    let facts = check::analyze_all(&w);
+    let report = check::check(&w, &facts);
+    println!("=== 房间体检 · {} 间房 ===", w.rooms.len());
+    for (r, f) in w.rooms.iter().zip(&facts) {
+        println!(
+            "  {:<4} {:<10} {:<20} {:>5} 行",
+            r.id(),
+            r.title(),
+            r.rel,
+            f.lines
+        );
+    }
+    for e in &report.errors {
+        println!("[阻断] {e}");
+    }
+    for wn in &report.warnings {
+        println!("[黄灯] {wn}");
+    }
+    let secs = t0.elapsed().as_secs_f32();
+    if report.errors.is_empty() {
+        println!("结论：通过（{} 条黄灯，{secs:.2}s）", report.warnings.len());
+        Ok(())
+    } else {
+        Err(format!("结论：未通过，{} 处阻断", report.errors.len()))
+    }
+}
+
+fn cmd_lock(force: bool) -> Result<(), String> {
+    let w = ws::load()?;
+    let facts = check::analyze_all(&w);
+    let old = check::read_lock(&w.root);
+    let mut refused = Vec::new();
+    let mut entries = std::collections::BTreeMap::new();
+    for (r, f) in w.rooms.iter().zip(&facts) {
+        if r.id().is_empty() {
+            refused.push(format!("{} 缺少 metadata.room.id", r.rel));
+            continue;
+        }
+        match &f.doc {
+            None => refused.push(format!("{} 缺少 ROOM.md", r.tag())),
+            Some(d) if d.contains(check::PLACEHOLDER) => {
+                refused.push(format!("{} 的 ROOM.md 还是模板", r.tag()))
+            }
+            _ => {}
+        }
+        if let Some((api0, doc0)) = old.get(r.id())
+            && *api0 != f.api
+            && *doc0 == f.doc_hash()
+            && !force
+        {
+            refused.push(format!(
+                "{} 对外接口变了但 ROOM.md 没改。先更新速读卡；确实不影响说明时用 cargo xtask lock --force",
+                r.tag()
+            ));
+        }
+        entries.insert(r.id().to_string(), (f.api.clone(), f.doc_hash()));
+    }
+    if !refused.is_empty() {
+        return Err(format!("没有登记：\n  - {}", refused.join("\n  - ")));
+    }
+    check::write_lock(&w.root, &entries)?;
+    println!("已登记 {} 间房到 {}", entries.len(), check::LOCK_FILE);
+    Ok(())
+}
+
+fn cmd_gate() -> Result<(), String> {
+    let t0 = Instant::now();
+    {
+        let w = ws::load()?;
+        let facts = check::analyze_all(&w);
+        let text = map::render(&w, &facts);
+        let path = w.root.join(check::MAP_FILE);
+        if fs::read_to_string(&path)
+            .unwrap_or_default()
+            .replace("\r\n", "\n")
+            != text
+        {
+            fs::write(&path, &text).map_err(|e| e.to_string())?;
+            let _ = Command::new("git")
+                .args(["add", check::MAP_FILE])
+                .current_dir(&w.root)
+                .status();
+            println!("[gate] 已自动刷新并暂存 {}", check::MAP_FILE);
+        }
+    }
+    cmd_check()?;
+    if has_subcommand("fmt") {
+        cargo(&["fmt", "--all", "--", "--check"])
+            .map_err(|_| "代码格式不对：运行 cargo fmt".to_string())?;
+    }
+    println!("[gate] 通过（{:.2}s）", t0.elapsed().as_secs_f32());
+    Ok(())
+}
+
+fn cmd_hooks() -> Result<(), String> {
+    let root = ws::root();
+    let dir = root.join(".githooks");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let hook = dir.join("pre-commit");
+    fs::write(
+        &hook,
+        "#!/bin/sh\n# 由 cargo xtask hooks 安装：提交前跑房间门禁。\nexec cargo xtask gate\n",
+    )
+    .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    let ok = Command::new("git")
+        .args(["config", "core.hooksPath", ".githooks"])
+        .current_dir(&root)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return Err("git config 失败：请确认当前目录是 git 仓库（先 git init）".into());
+    }
+    println!("已启用 .githooks/pre-commit（core.hooksPath = .githooks）");
+    Ok(())
+}
+
+fn cmd_ci() -> Result<(), String> {
+    if has_subcommand("fmt") {
+        cargo(&["fmt", "--all", "--", "--check"])?;
+    } else {
+        println!("[ci] 没装 rustfmt，跳过格式检查（rustup component add rustfmt）");
+    }
+    cmd_check()?;
+    if has_subcommand("clippy") {
+        cargo(&[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ])?;
+    } else {
+        println!("[ci] 没装 clippy，跳过（rustup component add clippy）");
+    }
+    cargo(&["test", "--workspace"])
+}
+
+fn cargo(args: &[&str]) -> Result<(), String> {
+    let ok = Command::new(ws::cargo())
+        .args(args)
+        .current_dir(ws::root())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("cargo {} 失败", args.join(" ")))
+    }
+}
+
+fn has_subcommand(sub: &str) -> bool {
+    Command::new(ws::cargo())
+        .args([sub, "--version"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
