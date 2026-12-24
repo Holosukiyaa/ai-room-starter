@@ -326,6 +326,35 @@ function checkCss(file, text, room, f, tokens) {
   for (const m of css.matchAll(CSS_COLOR)) {
     f.errors.push(`${where}:${lineOf(m.index)} 裸颜色值 ${m[0]}：颜色只能用设计变量 var(--color-…)`);
   }
+  for (const m of css.matchAll(/\b(?:repeating-)?(?:linear|radial|conic)-gradient\(/g)) {
+    f.errors.push(
+      `${where}:${lineOf(m.index)} 不要在组件样式里写渐变 ${m[0]}…：保持扁平克制，确需渐变请收进 tokens.css 变量`,
+    );
+  }
+  for (const m of css.matchAll(/\bbox-shadow\s*:\s*([^;}]+)/g)) {
+    const v = m[1].trim();
+    if (!/^(?:none|inherit|initial|unset|var\(\s*--[\w-]+\s*\))$/.test(v)) {
+      f.errors.push(`${where}:${lineOf(m.index)} 裸 box-shadow：阴影只能用 var(--shadow-…) 或 none`);
+    }
+  }
+  for (const m of css.matchAll(/\bz-index\s*:\s*([^;}]+)/g)) {
+    const v = m[1].trim();
+    if (!/^(?:auto|0|1|-1|inherit|initial|unset|var\(\s*--[\w-]+\s*\))$/.test(v)) {
+      f.errors.push(
+        `${where}:${lineOf(m.index)} 魔法 z-index: ${v}：层级只能用 var(--z-…)（在 tokens.css 统一维护）或 auto / 0 / 1 / -1`,
+      );
+    }
+  }
+  for (const m of css.matchAll(/\b100vw\b/g)) {
+    f.errors.push(`${where}:${lineOf(m.index)} 不要写 100vw（带竖滚动条时必出横滚）：改用 100%`);
+  }
+  if (!css.includes(":focus-visible")) {
+    for (const m of css.matchAll(/\boutline\s*:\s*(?:none|0)\b/g)) {
+      f.errors.push(
+        `${where}:${lineOf(m.index)} 不要直接去掉 outline（键盘焦点会消失）：保留默认轮廓，或配好 :focus-visible 替代样式`,
+      );
+    }
+  }
   for (const m of css.matchAll(/!important/g)) {
     f.errors.push(`${where}:${lineOf(m.index)} 不要用 !important：改选择器或拆组件`);
   }
@@ -354,6 +383,13 @@ function checkCss(file, text, room, f, tokens) {
     if (/(^|\s)-?\d*\.?\d+(px|rem|em)\b/.test(m[3])) {
       f.warnings.push(
         `${where}:${lineOf(m.index)} ${m[1]}${m[2] ?? ""} 写了固定数值：优先用 var(--space-…) / var(--font-size-…) / var(--radius-…)`,
+      );
+    }
+  }
+  for (const m of css.matchAll(/(?<![-\w])width\s*:\s*(\d+)px\b/g)) {
+    if (Number(m[1]) > 400) {
+      f.warnings.push(
+        `${where}:${lineOf(m.index)} 写死了大宽度 width: ${m[1]}px：改用 max-width 配合 100%，小屏才不会撑破`,
       );
     }
   }
@@ -520,6 +556,16 @@ function scanImports(ws, room, file, ast, isTest, facades, ctx, f) {
           err(line, `代码里写了颜色 "${node.quasis[0].value.cooked}"：颜色只能来自设计变量，写进 CSS Modules`);
         }
         break;
+      case "JSXOpeningElement": {
+        const tag = node.name?.type === "JSXIdentifier" ? node.name.name : null;
+        if (!isTest && tag && ["div", "span", "p", "li", "section", "article", "img"].includes(tag)) {
+          const attrs = new Set(node.attributes.filter((a) => a.type === "JSXAttribute").map((a) => nameOf(a.name)));
+          if (attrs.has("onClick") && !attrs.has("onKeyDown") && !attrs.has("onKeyUp")) {
+            err(line, `不要给 <${tag}> 直接绑 onClick（键盘进不去、没焦点态）：改用 <button type="button">`);
+          }
+        }
+        break;
+      }
       case "MemberExpression":
         if (node.object?.type === "Identifier" && namespaces.has(node.object.name)) {
           const owner = namespaces.get(node.object.name);

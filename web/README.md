@@ -42,7 +42,7 @@ node tools/rooms.mjs ci      # biome + tsc + 体检 + 全量测试 + 构建
 | 私有实现 | 房间里的 `.tsx` / `.ts` / `.module.css`；跨房直接引用会被拦 | `rooms.mjs` |
 | 连接 | `room.json` 的 `depends`，和真实 import 双向对账 | `rooms.mjs` |
 | 分层 + 同层隔离 | `app → pages → features → shared`；`pages`、`features` 同层房间互不引用，组合放到上一层 | `rooms.mjs` |
-| 样式与设计变量 | 房间里只用 CSS Modules；颜色只能用 `src/styles/tokens.css` 里的 `var(--…)`，禁 `!important`、`:global` 和跨房样式引用 | `rooms.mjs` |
+| 样式与视觉下限 | 房间里只用 CSS Modules；颜色/阴影/层级走 `src/styles/tokens.css`（禁裸色、禁渐变、禁裸阴影、禁魔法 `z-index`、禁 `100vw`、禁 `!important`、`:global`、跨房样式引用、禁无 `:focus-visible` 的 `outline: none`、禁 `<div onClick>` 冒充按钮） | `rooms.mjs` |
 | 依赖白名单 | 每个 npm 包都要在 `rooms.config.json` 的 `dependencies` 写一句用途 | `rooms.mjs` |
 | 速读卡 | `ROOM.md`，≤ 600 字 | `rooms.mjs` |
 | 全景地图 | `MAP.md`，自动生成：房间、依赖、导出接口、mermaid 依赖图 | `rooms.mjs` |

@@ -16,7 +16,7 @@
 | 大门 | `src/lib.rs`（只放私有 `mod` + `pub use`） | `__init__.py`（只放相对导入 + `__all__`） | `index.ts`（只放 `export { … } from "./…"`） |
 | 边界谁守 | **编译器**：没声明的依赖、私有模块都用不了 | `tools/rooms.py` 用 AST 核对，堵上 importlib、`sys.modules` 等绕过写法 | `tools/rooms.mjs` 用 AST 核对，堵上深层 import、动态 `import()`、`require`、跨房 CSS |
 | 连接声明 | 房间 `Cargo.toml` 的 `[dependencies]` | 房间 `room.toml` 的 `depends` | 房间 `room.json` 的 `depends`；`pages` / `features` 同层互不引用 |
-| 前端专属 | — | — | CSS Modules + 设计变量（禁裸色/`!important`/`:global`）、npm 依赖白名单、组件 Props 指纹、禁快照 |
+| 前端专属 | — | — | CSS Modules + 视觉下限门禁（设计变量、禁裸色/渐变/裸阴影/魔法 `z-index`/`100vw`/`<div onClick>`）、npm 依赖白名单、组件 Props 指纹、禁快照 |
 | 施工工具 | `cargo xtask <命令>` | `python tools/rooms.py <命令>`（只用标准库） | `node tools/rooms.mjs <命令>`（只依赖 `@babel/parser`） |
 | 依赖 | Rust 工具链 | Python 3.11+ | Node 22.18+ / 24+ 与 pnpm |
 
@@ -49,8 +49,8 @@ cd my-app && git init
 | `MAP.md` 必须是最新的 | 阻断 |
 | 不准提交真 Key（`sk-`、`ghp_`、`AKIA`、私钥……）和密钥 / 本地私密配置文件 | 阻断 |
 | **测试预算**：每间房测试行数 ≤ 正式代码 × 1.0（保底 80 行），放宽要写理由 | 阻断 |
-| 前端专属：只用 CSS Modules 与设计变量、npm 包要在 `rooms.config.json` 登记用途、禁快照测试 | 阻断 |
-| 单房代码超过 1200 行（前端单组件超 300 行、与 `shared/ui` 重名、手写 `px` 间距） | 黄灯 |
+| 前端专属：CSS Modules + 视觉下限（禁裸色/渐变/裸阴影/魔法 `z-index`/`100vw`/无焦点 `outline: none`/`<div onClick>`）、npm 依赖白名单、禁快照测试 | 阻断 |
+| 单房代码超过 1200 行（前端单组件超 300 行、与 `shared/ui` 重名、手写 `px` 间距、写死 `width > 400px`） | 黄灯 |
 
 提交钩子检查的是**暂存区快照**：`git add -p` 只暂存一部分时，查的就是真正要提交的内容；钩子不会替你改文件或 `git add`。
 

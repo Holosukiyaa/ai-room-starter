@@ -342,6 +342,66 @@ describe("前端样式与设计变量", () => {
       assert.ok(out.includes("[黄灯]") && out.includes("写了固定数值"), out);
     }),
   );
+
+  test(
+    "裸渐变、裸阴影、魔法 z-index、100vw 会被拦，合规变量与基础值放行",
+    withSandbox((s) => {
+      s.append(
+        PRICING_CSS,
+        "\n.ok { box-shadow: var(--shadow-sm); z-index: var(--z-modal); }\n.ok2 { box-shadow: none; z-index: 1; max-width: 960px; }\n",
+      );
+      assertPasses(s);
+
+      s.append(
+        PRICING_CSS,
+        "\n.bad { background: linear-gradient(90deg, var(--color-bg), var(--color-surface)); box-shadow: 0 20px 60px currentColor; z-index: 9999; width: 100vw; }\n",
+      );
+      const { status, out } = s.check();
+      assert.notEqual(status, 0);
+      assert.ok(out.includes("不要在组件样式里写渐变"), out);
+      assert.ok(out.includes("裸 box-shadow"), out);
+      assert.ok(out.includes("魔法 z-index: 9999"), out);
+      assert.ok(out.includes("不要写 100vw"), out);
+    }),
+  );
+
+  test(
+    "写死大宽度 width > 400px 出黄灯，max-width 不误报",
+    withSandbox((s) => {
+      s.append(PRICING_CSS, "\n.wide { width: 720px; }\n");
+      const out = assertPasses(s);
+      assert.ok(out.includes("[黄灯]") && out.includes("写死了大宽度 width: 720px"), out);
+    }),
+  );
+
+  test(
+    "裸 outline: none 会被拦，配了 :focus-visible 后放行",
+    withSandbox((s) => {
+      s.append(PRICING_CSS, "\n.btn { outline: none; }\n");
+      assertBlocked(s, "不要直接去掉 outline");
+
+      s.append(PRICING_CSS, "\n.btn:focus-visible { border-color: var(--color-primary); }\n");
+      assertPasses(s);
+    }),
+  );
+
+  test(
+    "<div onClick> 冒充按钮会被拦，配了 onKeyDown 或用 <button> 放行",
+    withSandbox((s) => {
+      s.append(
+        "src/features/pricing/PriceSummary.tsx",
+        "\nexport function _Bad() { return <div onClick={() => {}}>x</div>; }\n",
+      );
+      assertBlocked(s, "不要给 <div> 直接绑 onClick");
+
+      s.replace(
+        "src/features/pricing/PriceSummary.tsx",
+        "<div onClick={() => {}}>x</div>",
+        "<div onClick={() => {}} onKeyDown={() => {}}>x</div>",
+      );
+      assertPasses(s);
+    }),
+  );
 });
 
 describe("组件纪律与测试预算", () => {

@@ -12,3 +12,8 @@ body {
   color: var(--color-text);
   background: var(--color-bg);
 }
+
+:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}

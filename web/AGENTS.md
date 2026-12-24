@@ -64,7 +64,8 @@ src/features/pricing/
 | 分层与同层隔离 | 只能沿 `app → pages → features → shared` 往后指；`pages`、`features` 同层房间互不引用；禁止循环依赖 |
 | 大门要纯 | `index.ts` 只放 `export { … } from "./…"`，不写实现、不写 `export *`、不转导别的房间 |
 | 样式只能用 CSS Modules | 房间里不准放普通 `.css`；禁止 `!important`、`:global`、跨房 `@import` / `composes` |
-| 颜色只能用设计变量 | CSS 和 TS/JSX 代码里都不准写裸色值（`#hex`、`rgb()`、`hsl()`、`oklch()` 等），且 `var(--…)` 必须在 `src/styles/tokens.css` 或本文件定义过；固定 `px`/`rem` 间距出黄灯 |
+| 视觉下限（设计变量与反丑） | CSS 和 TS/JSX 禁裸色值（`#hex`/`rgb`/`hsl`/`oklch` 等）；禁组件内渐变、`box-shadow` 只用 `var(--shadow-…)` 或 `none`、禁魔法 `z-index`（用 `var(--z-…)` 或 `auto/0/1/-1`）、禁 `100vw`、禁无 `:focus-visible` 的 `outline: none`；`var(--…)` 必须已定义；固定 `px`/`rem` 间距和大 `width: Npx`（>400px）出黄灯 |
+| 交互无障碍底线 | 禁止给 `<div>`、`<span>` 等非交互标签直接绑 `onClick`（除非同时处理键盘事件），可点动作请用 `<button type="button">` |
 | 依赖白名单 | `package.json` 里的每个 npm 包都必须在 `rooms.config.json` 的 `dependencies` 写一句用途，先确认现有依赖和浏览器原生 API 做不到再装新包 |
 | 组件体量与去重 | 业务房里写了和 `shared/ui` 同名的组件出黄灯；单个 `.tsx`/`.jsx` 超过 300 行出黄灯；单房超过 1200 行出黄灯 |
 | 速读卡 | `ROOM.md` ≤ 600 个非空白字符、≤ 2 KB，不能留「待填写」 |
@@ -73,6 +74,15 @@ src/features/pricing/
 | 不准提交密钥 | 真 Key（`sk-`、`ghp_`、`AKIA`、私钥……）和 `.env.local`、`*.pem`、`*.key` 等文件会被拦；公开模板命名 `.env.example` |
 
 「接口变了」只看 `index.ts` 导出的签名、Props 类型和签名用到的本房类型。改组件 JSX 内部结构、改 CSS、改注释、加未导出的辅助函数都不算，不用动 `ROOM.md`。
+
+## 界面下限（门禁之外的 4 条常识）
+
+上面的静态规则兜住了色盘、间距、层级和焦点，剩下 4 件事机器查不到，写页面时自己盯住：
+
+1. **一屏只给 1 个主按钮**，其余动作降成次级按钮或文字链接。
+2. **长文本防撑破**：列表/表格/卡片标题加 `min-width: 0` + 截断或换行策略，真数据进来不许变形。
+3. **补齐中间态**：涉及异步数据或筛选的视图，顺手把空态、加载态、报错态写完。
+4. **一屏只回答 1～2 个业务问题**：别把不相关的指标和配置硬塞同一张卡片。
 
 ## 提交
 
