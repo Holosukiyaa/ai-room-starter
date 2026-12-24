@@ -33,7 +33,7 @@ class Sandbox {
     this.dir = path.join(this.tmp, "proj");
     copyTemplate(TEMPLATE, this.dir);
     this.link = path.join(this.dir, "node_modules");
-    fs.symlinkSync(path.join(TEMPLATE, "node_modules"), this.link, "junction");
+    fs.symlinkSync(fs.realpathSync(path.join(TEMPLATE, "node_modules")), this.link, "junction");
   }
 
   close() {
@@ -92,6 +92,7 @@ class Sandbox {
   gitRepo() {
     this.git("init", "-q");
     this.git("add", "-A");
+    assert.equal(this.git("ls-files", "node_modules").trim(), "", "node_modules 不应被 git 追踪");
     this.git("commit", "-q", "-m", "init");
   }
 

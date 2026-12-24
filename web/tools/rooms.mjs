@@ -72,7 +72,7 @@ function walk(dir, out = []) {
     if (e.isDirectory()) walk(p, out);
     else out.push(p);
   }
-  return out.sort();
+  return out.sort((a, b) => rel(a).localeCompare(rel(b)));
 }
 
 let babel;
@@ -1136,6 +1136,15 @@ function git(args, cwd = ROOT) {
   return r.status === 0 ? r.stdout : null;
 }
 
+function existsAny(p) {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** 提交前门禁：只看暂存区。MAP.md 过期时直接拦下，不替你偷偷 git add。 */
 function cmdGate(lint) {
   const t0 = performance.now();
@@ -1144,6 +1153,7 @@ function cmdGate(lint) {
   if (!top) throw new Fail("git rev-parse 失败：当前目录是 git 仓库吗？");
   const snap = fs.mkdtempSync(path.join(os.tmpdir(), "ai-room-gate-"));
   const link = path.join(snap, prefix, "node_modules");
+  let linked = false;
   try {
     const out = spawnSync(
       "git",
@@ -1157,7 +1167,11 @@ function cmdGate(lint) {
     const project = path.join(snap, prefix);
     const tool = path.join(project, "tools", "rooms.mjs");
     if (!isFile(tool)) throw new Fail("暂存区里没有 tools/rooms.mjs：请先 git add tools/rooms.mjs");
-    if (isDir(path.join(ROOT, "node_modules"))) fs.symlinkSync(path.join(ROOT, "node_modules"), link, "junction");
+    const nm = path.join(ROOT, "node_modules");
+    if (isDir(nm) && !existsAny(link)) {
+      fs.symlinkSync(fs.realpathSync(nm), link, "junction");
+      linked = true;
+    }
     console.log("[gate] 检查暂存区快照（未暂存的改动不参与）");
     const r = spawnSync(process.execPath, [tool, "check", "--no-git"], { cwd: project, stdio: "inherit" });
     if (r.status !== 0) throw new Fail("暂存区体检没过");
@@ -1170,12 +1184,14 @@ function cmdGate(lint) {
       );
   } finally {
     // 先拆掉指向真实 node_modules 的链接，再删快照，绝不碰真实依赖
-    try {
-      fs.unlinkSync(link);
-    } catch {
+    if (linked) {
       try {
-        fs.rmdirSync(link);
-      } catch {}
+        fs.unlinkSync(link);
+      } catch {
+        try {
+          fs.rmdirSync(link);
+        } catch {}
+      }
     }
     fs.rmSync(snap, { recursive: true, force: true });
   }
@@ -1278,13 +1294,19 @@ function cmdHooks() {
 }
 
 function cmdCi() {
+  console.log("[ci] 1/6 biome check");
   runNode(BIN.biome, ["check", "."], "biome check 没过：运行 pnpm biome check --write");
+  console.log("[ci] 2/6 tsc");
   runNode(BIN.tsc, ["-p", "."], "类型检查没过");
+  console.log("[ci] 3/6 rooms check");
   cmdCheck();
+  console.log("[ci] 4/6 vitest");
   runNode(BIN.vitest, ["run"], "测试没过");
+  console.log("[ci] 5/6 tools regression tests");
   if (spawnSync(process.execPath, ["--test", "tools/"], { cwd: ROOT, stdio: "inherit" }).status !== 0) {
     throw new Fail("施工工具的回归测试没过");
   }
+  console.log("[ci] 6/6 vite build");
   runNode(BIN.vite, ["build"], "构建没过");
 }
 
