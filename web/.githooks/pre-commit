@@ -1,0 +1,3 @@
+#!/bin/sh
+# 由 node tools/rooms.mjs hooks 安装：提交前检查暂存区。
+exec node tools/rooms.mjs gate

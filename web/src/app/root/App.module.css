@@ -1,0 +1,17 @@
+.shell {
+  min-height: 100vh;
+}
+
+.header {
+  padding: var(--space-4) var(--space-6);
+  background: var(--color-surface);
+  border-bottom: var(--border-1);
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+}
+
+.main {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: var(--space-6);
+}

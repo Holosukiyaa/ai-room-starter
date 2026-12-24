@@ -1,0 +1,34 @@
+{
+  "project": "myapp-web",
+  "src": "src",
+  "layers": ["app", "pages", "features", "shared"],
+  "isolated_layers": ["pages", "features"],
+  "layer_labels": {
+    "app": "应用外壳：入口、全局布局、Provider",
+    "pages": "页面：把功能拼成一页",
+    "features": "业务功能：一个功能一间房",
+    "shared": "公共层：ui 组件库、工具函数，不认识任何业务"
+  },
+  "tokens": "src/styles/tokens.css",
+  "max_doc_chars": 600,
+  "max_doc_bytes": 2048,
+  "max_room_lines": 1200,
+  "max_component_lines": 300,
+  "max_test_ratio": 1.0,
+  "min_test_budget": 80,
+  "dependencies": {
+    "react": "UI 框架",
+    "react-dom": "React 渲染到浏览器",
+    "typescript": "类型检查（tsc）",
+    "@babel/parser": "rooms.mjs 用它解析 TS/JSX 源码（纯 JS，无依赖）",
+    "vite": "开发服务器与打包",
+    "@vitejs/plugin-react": "Vite 的 React 支持",
+    "vitest": "测试运行器",
+    "@testing-library/react": "按用户行为测试组件",
+    "@testing-library/dom": "@testing-library/react 的依赖",
+    "happy-dom": "测试用的轻量 DOM 环境",
+    "@biomejs/biome": "格式化 + lint（一个工具顶 ESLint + Prettier）",
+    "@types/react": "React 类型",
+    "@types/react-dom": "ReactDOM 类型"
+  }
+}

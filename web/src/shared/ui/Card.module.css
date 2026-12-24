@@ -1,0 +1,11 @@
+.card {
+  padding: var(--space-5);
+  background: var(--color-surface);
+  border: var(--border-1);
+  border-radius: var(--radius-2);
+}
+
+.title {
+  margin: 0 0 var(--space-4);
+  font-size: var(--font-size-lg);
+}
