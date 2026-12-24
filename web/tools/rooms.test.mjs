@@ -1,5 +1,5 @@
 // 回归测试：把模板复制到临时目录，故意违规，确认门禁拦得住。
-// 运行：node --test tools/（node tools/rooms.mjs ci 会自动跑）
+// 运行：node --test tools/rooms.test.mjs（node tools/rooms.mjs ci 会自动跑）
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";

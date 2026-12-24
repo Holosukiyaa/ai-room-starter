@@ -1250,6 +1250,16 @@ function testPlan(ws, facts, changed) {
   return { all: "", rooms: ws.rooms.filter((r) => hit.has(r.name)), tools };
 }
 
+function toolTests() {
+  const dir = path.join(ROOT, "tools");
+  if (!isDir(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .filter((f) => /\.test\.[cm]?js$/.test(f))
+    .sort()
+    .map((f) => `tools/${f}`);
+}
+
 /** 只测受影响的房间：本地和 AI 默认用这个；全量测试交给 --all 和 CI。 */
 function cmdTest(args) {
   const i = args.indexOf("--base");
@@ -1265,17 +1275,18 @@ function cmdTest(args) {
         : testPlan(ws, analyzeAll(ws).facts, changed);
   }
   const runs = [];
+  const tfiles = toolTests();
   if (plan.all) {
     console.log(`[test] 跑全部：${plan.all}`);
     runs.push(["vitest", ["run", "--passWithNoTests"]]);
-    runs.push(["node-test", ["--test", "tools/"]]);
+    if (tfiles.length) runs.push(["node-test", ["--test", ...tfiles]]);
   } else if (!plan.rooms.length && !plan.tools) {
     console.log("[test] 改动没有涉及任何房间或 tools/，不用跑测试");
     return;
   } else {
     console.log(`[test] 将测试：${[...plan.rooms.map((r) => r.id), ...(plan.tools ? ["tools"] : [])].join(" ")}`);
     if (plan.rooms.length) runs.push(["vitest", ["run", "--passWithNoTests", ...plan.rooms.map((r) => r.rel)]]);
-    if (plan.tools) runs.push(["node-test", ["--test", "tools/"]]);
+    if (plan.tools && tfiles.length) runs.push(["node-test", ["--test", ...tfiles]]);
   }
   for (const [kind, a] of runs) console.log(`[test] ${kind === "vitest" ? "vitest" : "node"} ${a.join(" ")}`);
   if (args.includes("--dry-run")) return;
@@ -1308,9 +1319,12 @@ function cmdCi() {
   cmdCheck();
   console.log("[ci] 4/6 vitest");
   runNode(BIN.vitest, ["run"], "测试没过");
-  console.log("[ci] 5/6 tools regression tests");
-  if (spawnSync(process.execPath, ["--test", "tools/"], { cwd: ROOT, stdio: "inherit" }).status !== 0) {
-    throw new Fail("施工工具的回归测试没过");
+  const tfiles = toolTests();
+  if (tfiles.length) {
+    console.log("[ci] 5/6 tools regression tests");
+    if (spawnSync(process.execPath, ["--test", ...tfiles], { cwd: ROOT, stdio: "inherit" }).status !== 0) {
+      throw new Fail("施工工具的回归测试没过");
+    }
   }
   console.log("[ci] 6/6 vite build");
   runNode(BIN.vite, ["build"], "构建没过");
