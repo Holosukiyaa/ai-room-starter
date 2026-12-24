@@ -1087,7 +1087,10 @@ function cmdCheck(useGit = true) {
       `  ${r.id.padEnd(4)} ${r.title.padEnd(8)} ${r.rel.padEnd(24)} 代码 ${String(f.lines).padStart(5)} 行 · 测试 ${String(f.testLines).padStart(4)}/${budget} 行`,
     );
   });
-  for (const e of errors) console.log(`[阻断] ${e}`);
+  for (const e of errors) {
+    console.log(`[阻断] ${e}`);
+    if (process.env.GITHUB_ACTIONS) console.log(`::error::${e}`);
+  }
   for (const w of warnings) console.log(`[黄灯] ${w}`);
   const secs = ((performance.now() - t0) / 1000).toFixed(2);
   if (errors.length) throw new Fail(`结论：未通过，${errors.length} 处阻断`);
@@ -1124,7 +1127,10 @@ function runNode(binRel, args, msg, cwd = ROOT) {
   const bin = path.join(ROOT, binRel);
   if (!isFile(bin)) throw new Fail(`找不到 ${binRel}：先运行 pnpm install`);
   const r = spawnSync(process.execPath, [bin, ...args], { cwd, stdio: "inherit" });
-  if (r.status !== 0) throw new Fail(msg);
+  if (r.status !== 0)
+    throw new Fail(
+      r.error ? `${msg}（${r.error.message}）` : `${msg}（exit=${r.status} signal=${r.signal ?? "none"}）`,
+    );
 }
 
 function git(args, cwd = ROOT) {
@@ -1430,6 +1436,7 @@ function main(argv) {
   } catch (e) {
     if (!(e instanceof Fail)) throw e;
     console.error(e.message);
+    if (process.env.GITHUB_ACTIONS) console.log(`::error::${e.message.replace(/\r?\n/g, "%0A")}`);
     return 1;
   }
   return 0;
