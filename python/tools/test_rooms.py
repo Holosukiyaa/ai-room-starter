@@ -292,5 +292,74 @@ class Scaffold(Base):
         self.assertTrue((self.s.dir / "shop" / "core" / "auth" / "__init__.py").is_file())
 
 
+def many_tests(n: int) -> str:
+    body = "".join(
+        f"    def test_{i}(self) -> None:\n        self.assertEqual(1 + 1, 2)\n\n" for i in range(n)
+    )
+    return f"\n\nclass Bloat(unittest.TestCase):\n{body}"
+
+
+class TestBudget(Base):
+    """6. 测试预算：测试不是保命符。"""
+
+    TESTS = "myapp/core/pricing/tests/test_api.py"
+
+    def test_test_bloat_is_blocked(self) -> None:
+        self.s.append(self.TESTS, many_tests(40))
+        self.assertBlocked("超出预算")
+
+    def test_test_named_files_outside_tests_dir_count(self) -> None:
+        self.s.write("myapp/core/pricing/test_extra.py", "import unittest\n" + many_tests(40))
+        self.assertBlocked("超出预算")
+
+    def test_test_ratio_needs_reason(self) -> None:
+        self.s.append(self.TESTS, many_tests(40))
+        self.s.replace(
+            "myapp/core/pricing/room.toml", "depends = []", "depends = []\ntest_ratio = 5.0"
+        )
+        out = self.s.check()
+        self.assertIn("test_ratio_reason", out)
+        self.assertNotIn("超出预算", out)
+        self.s.replace(
+            "myapp/core/pricing/room.toml",
+            "test_ratio = 5.0",
+            'test_ratio = 5.0\ntest_ratio_reason = "计价规则组合多，需要穷举"',
+        )
+        self.assertPasses()
+
+
+class AffectedTests(Base):
+    """7. 只测受影响的房间。"""
+
+    def plan(self) -> str:
+        r = self.s.rooms("test", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout.splitlines()[0]
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.s.git_repo()
+
+    def test_core_change_also_tests_dependents(self) -> None:
+        self.s.append("myapp/core/pricing/_calc.py", "\n")
+        self.assertEqual(self.plan(), "[test] 将测试：A1 C1")
+
+    def test_app_change_tests_only_itself(self) -> None:
+        self.s.append("myapp/app/cli/_run.py", "\n")
+        self.assertEqual(self.plan(), "[test] 将测试：A1")
+
+    def test_docs_change_runs_nothing(self) -> None:
+        self.s.append("README.md", "\n")
+        self.assertIn("不用跑测试", self.plan())
+
+    def test_root_config_change_runs_all(self) -> None:
+        self.s.append("pyproject.toml", "\n")
+        self.assertIn("跑全部", self.plan())
+
+    def test_tools_change_runs_tool_tests(self) -> None:
+        self.s.append("tools/rooms.py", "\n")
+        self.assertEqual(self.plan(), "[test] 将测试：tools")
+
+
 if __name__ == "__main__":
     unittest.main()

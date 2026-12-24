@@ -7,7 +7,7 @@ use crate::ws::{Room, Workspace};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 模板占位词：出现在 ROOM.md 或 metadata 里就说明还没写完。
 pub const PLACEHOLDER: &str = "待填写";
@@ -16,7 +16,10 @@ pub const MAP_FILE: &str = "MAP.md";
 
 #[derive(Default)]
 pub struct Facts {
+    /// 正式代码非空行数（src/ 里去掉内联测试）。
     pub lines: usize,
+    /// 测试代码非空行数（tests/、benches/、内联 #[cfg(test)] / #[test]、cfg(test) 模块文件）。
+    pub test_lines: usize,
     pub exports: Vec<String>,
     /// 对外接口指纹；纯可执行房间为空。
     pub api: String,
@@ -41,8 +44,9 @@ impl Facts {
 pub fn analyze(ws: &Workspace, room: &Room) -> Facts {
     let mut f = Facts::default();
     let src_dir = room.dir.join("src");
-    let mut parsed = Vec::new(); // 只收 src/ 里的文件，用来算接口指纹
-    // 整间房都扫（src/、tests/、benches/、examples/、build.rs），越界引用哪里都不行
+    let test_dirs = [room.dir.join("tests"), room.dir.join("benches")];
+    // 第一遍：读全部文件。整间房都扫（src/、tests/、benches/、examples/、build.rs），越界引用哪里都不行
+    let mut files: Vec<(PathBuf, String, Option<syn::File>)> = Vec::new();
     for path in api::rs_files(&room.dir) {
         let shown = rel(&ws.root, &path);
         let text = match fs::read_to_string(&path) {
@@ -52,17 +56,47 @@ pub fn analyze(ws: &Workspace, room: &Room) -> Facts {
                 continue;
             }
         };
-        let in_src = path.starts_with(&src_dir);
-        if in_src {
-            f.lines += text.lines().count();
-        }
         for v in api::boundary_violations(&text, &path, &room.dir) {
             f.errors.push(format!("{shown} {v}"));
         }
-        match syn::parse_file(&text) {
-            Ok(file) if in_src => parsed.push((path, file)),
-            Ok(_) => {}
-            Err(e) => f.errors.push(format!("{shown} 语法错误：{e}")),
+        let parsed = match syn::parse_file(&text) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                f.errors.push(format!("{shown} 语法错误：{e}"));
+                None
+            }
+        };
+        files.push((path, text, parsed));
+    }
+
+    // `#[cfg(test)] mod x;` 指向的文件（及其子目录）整份算测试
+    let mut test_territory: Vec<PathBuf> = Vec::new();
+    for (path, _, parsed) in &files {
+        if let Some(file) = parsed
+            && path.starts_with(&src_dir)
+        {
+            test_territory.extend(api::test_mod_paths(path, file));
+        }
+    }
+
+    // 第二遍：分开数正式代码和测试代码
+    let mut parsed = Vec::new(); // 只收 src/ 里的文件，用来算接口指纹
+    for (path, text, file) in files {
+        let non_blank = non_blank_lines(&text);
+        let is_test_file = test_dirs.iter().any(|d| path.starts_with(d))
+            || test_territory.iter().any(|t| path.starts_with(t));
+        if is_test_file {
+            f.test_lines += non_blank;
+        } else if path.starts_with(&src_dir) {
+            let inline = file
+                .as_ref()
+                .map(|file| api::inline_test_lines(&text, file))
+                .unwrap_or(0);
+            f.test_lines += inline;
+            f.lines += non_blank.saturating_sub(inline);
+            if let Some(file) = file {
+                parsed.push((path, file));
+            }
         }
     }
 
@@ -116,6 +150,22 @@ pub fn analyze(ws: &Workspace, room: &Room) -> Facts {
 
 pub fn analyze_all(ws: &Workspace) -> Vec<Facts> {
     ws.rooms.iter().map(|r| analyze(ws, r)).collect()
+}
+
+pub fn non_blank_lines(text: &str) -> usize {
+    text.lines().filter(|l| !l.trim().is_empty()).count()
+}
+
+/// 这间房的测试预算（行）。
+pub fn test_budget(ws: &Workspace, room: &Room, f: &Facts) -> (usize, f64) {
+    let ratio = room.meta["test_ratio"]
+        .as_f64()
+        .unwrap_or(ws.config.max_test_ratio);
+    let budget = ws
+        .config
+        .min_test_budget
+        .max((f.lines as f64 * ratio).ceil() as usize);
+    (budget, ratio)
 }
 
 pub struct Report {
@@ -224,6 +274,22 @@ pub fn check(ws: &Workspace, facts: &[Facts], use_git: bool) -> Report {
             warnings.push(format!(
                 "{tag} src/ 已有 {} 行（> {}）：考虑按职责拆房；确属高内聚可在 metadata.room 写 waive_size = \"理由\"",
                 f.lines, cfg.max_room_lines
+            ));
+        }
+
+        // 4b. 测试预算：测试不是保命符，只验证大门的行为
+        if !room.meta["test_ratio"].is_null() && room.field("test_ratio_reason").is_empty() {
+            errors.push(format!(
+                "{tag} 写了 test_ratio 就必须写 test_ratio_reason（这间房为什么需要更多测试）"
+            ));
+        }
+        let (budget, ratio) = test_budget(ws, room, f);
+        if f.test_lines > budget {
+            errors.push(format!(
+                "{tag} 测试 {} 行，超出预算 {budget} 行（正式代码 {} 行 × {ratio}，保底 {}）：\
+                 合并重复用例、删掉测私有实现的测试，只留「大门行为 + ROOM.md 里的边界」；\
+                 确实需要就在 metadata.room 写 test_ratio 和 test_ratio_reason",
+                f.test_lines, f.lines, cfg.min_test_budget
             ));
         }
 

@@ -1,5 +1,6 @@
 //! 房间式施工工具。用法：cargo xtask <命令>（不带参数看帮助）。
 
+mod affected;
 mod api;
 mod check;
 mod map;
@@ -26,6 +27,7 @@ fn main() -> ExitCode {
         Some("check") => cmd_check(&root),
         Some("lock") => cmd_lock(&root, rest.iter().any(|a| a == "--force")),
         Some("gate") => gate(&root, true),
+        Some("test") => cmd_test(&root, rest),
         Some("hooks") => cmd_hooks(&root),
         Some("ci") => cmd_ci(&root),
         _ => {
@@ -51,6 +53,7 @@ const HELP: &str = r#"
   check                                          体检（只读，CI 用）
   lock [--force]                                 登记接口指纹（改完 ROOM.md 后运行）
   gate                                           提交前门禁：检查暂存区快照 + fmt
+  test [--all] [--base <分支>] [--dry-run]       只测改动的房间和依赖它们的房间（--all 跑全部）
   hooks                                          安装 git pre-commit 钩子
   ci                                             fmt + 体检 + clippy + 全量测试
 "#;
@@ -88,12 +91,15 @@ fn print_report(
 ) -> Result<(), String> {
     println!("=== 房间体检 · {} 间房 ===", w.rooms.len());
     for (r, f) in w.rooms.iter().zip(facts) {
+        let (budget, _) = check::test_budget(w, r, f);
         println!(
-            "  {:<4} {:<10} {:<20} {:>5} 行",
+            "  {:<4} {:<10} {:<20} 代码 {:>5} 行 · 测试 {:>4}/{} 行",
             r.id(),
             r.title(),
             r.rel,
-            f.lines
+            f.lines,
+            f.test_lines,
+            budget
         );
     }
     for e in &report.errors {
@@ -228,6 +234,57 @@ pub(crate) fn gate(root: &Path, fmt: bool) -> Result<(), String> {
     }
     println!("[gate] 通过（{:.2}s）", t0.elapsed().as_secs_f32());
     Ok(())
+}
+
+/// 只测受影响的房间：本地和 AI 默认用这个；全量测试交给 `--all` 和 CI。
+fn cmd_test(root: &Path, args: &[String]) -> Result<(), String> {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let base = args
+        .iter()
+        .position(|a| a == "--base")
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str);
+    let w = ws::load_at(root)?;
+    let plan = if has("--all") {
+        affected::Plan::All("指定了 --all".into())
+    } else {
+        match affected::changed_files(root, base) {
+            Some(files) => affected::plan(&w, &files),
+            None => affected::Plan::All("拿不到 git 改动（不是 git 仓库或还没有提交）".into()),
+        }
+    };
+    let mut cmd = vec!["test".to_string()];
+    match &plan {
+        affected::Plan::Nothing => {
+            println!("[test] 改动没有涉及任何房间或 xtask，不用跑测试");
+            return Ok(());
+        }
+        affected::Plan::All(why) => {
+            println!("[test] 跑全部：{why}");
+            cmd.push("--workspace".into());
+        }
+        affected::Plan::Crates(crates) => {
+            let ids: Vec<String> = crates
+                .iter()
+                .map(|c| {
+                    w.room_by_crate(c)
+                        .map(|r| r.id().to_string())
+                        .unwrap_or_else(|| c.clone())
+                })
+                .collect();
+            println!("[test] 将测试：{}", ids.join(" "));
+            for c in crates {
+                cmd.push("-p".into());
+                cmd.push(c.clone());
+            }
+        }
+    }
+    println!("[test] cargo {}", cmd.join(" "));
+    if has("--dry-run") {
+        return Ok(());
+    }
+    let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
+    cargo_in(root, &refs)
 }
 
 fn cmd_hooks(root: &Path) -> Result<(), String> {

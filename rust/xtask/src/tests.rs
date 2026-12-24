@@ -1,6 +1,6 @@
 //! 回归测试：把模板复制到临时目录，故意违规，确认门禁拦得住（每条对应一个修过的漏洞）。
 
-use crate::{check, gate, scaffold, ws};
+use crate::{affected, check, gate, scaffold, ws};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -293,4 +293,113 @@ fn staged_env_file_is_blocked() {
     s.write(".env", "TOKEN=abc\n");
     s.git(&["add", "-f", ".env"]);
     assert!(gate(&s.dir, false).is_err());
+}
+
+// ── 6. 测试预算：测试不是保命符 ──
+
+fn many_tests(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("#[test]\nfn t{i}() {{\n    assert_eq!(1 + 1, 2);\n}}\n"))
+        .collect()
+}
+
+#[test]
+fn test_bloat_is_blocked() {
+    let s = Sandbox::new("bloat");
+    s.append("core/pricing/tests/api.rs", &many_tests(30));
+    assert!(has(&s.errors(), "超出预算"));
+}
+
+#[test]
+fn inline_test_modules_count_as_tests() {
+    let s = Sandbox::new("inline");
+    s.append(
+        "core/pricing/src/calc.rs",
+        &format!("\n#[cfg(test)]\nmod more {{\n{}}}\n", many_tests(30)),
+    );
+    let errs = s.errors();
+    assert!(has(&errs, "超出预算"), "{errs:?}");
+}
+
+#[test]
+fn cfg_test_module_file_counts_as_tests() {
+    let s = Sandbox::new("modfile");
+    s.append(
+        "core/pricing/src/lib.rs",
+        "\n#[cfg(test)]\nmod extra_tests;\n",
+    );
+    s.write("core/pricing/src/extra_tests.rs", &many_tests(30));
+    assert!(has(&s.errors(), "超出预算"));
+}
+
+#[test]
+fn test_ratio_needs_reason() {
+    let s = Sandbox::new("ratio");
+    s.append("core/pricing/tests/api.rs", &many_tests(30));
+    s.replace(
+        "core/pricing/Cargo.toml",
+        "summary = \"校验金额和折扣",
+        "test_ratio = 5.0\nsummary = \"校验金额和折扣",
+    );
+    let errs = s.errors();
+    assert!(has(&errs, "test_ratio_reason"), "{errs:?}");
+    assert!(!has(&errs, "超出预算"), "{errs:?}");
+    s.replace(
+        "core/pricing/Cargo.toml",
+        "test_ratio = 5.0",
+        "test_ratio = 5.0\ntest_ratio_reason = \"计价规则组合多，需要穷举\"",
+    );
+    assert_eq!(s.errors(), Vec::<String>::new());
+}
+
+// ── 7. 只测受影响的房间 ──
+
+fn plan_for(s: &Sandbox, changed: &[&str]) -> affected::Plan {
+    let w = ws::load_at(&s.dir).unwrap();
+    let files: Vec<String> = changed.iter().map(|c| c.to_string()).collect();
+    affected::plan(&w, &files)
+}
+
+#[test]
+fn affected_follows_reverse_dependencies() {
+    let s = Sandbox::new("affected");
+    assert_eq!(
+        plan_for(&s, &["core/pricing/src/calc.rs"]),
+        affected::Plan::Crates(vec!["cli".into(), "pricing".into()])
+    );
+    assert_eq!(
+        plan_for(&s, &["app/cli/src/args.rs"]),
+        affected::Plan::Crates(vec!["cli".into()])
+    );
+    assert_eq!(
+        plan_for(&s, &["README.md", "AGENTS.md"]),
+        affected::Plan::Nothing
+    );
+    assert!(matches!(
+        plan_for(&s, &["Cargo.lock"]),
+        affected::Plan::All(_)
+    ));
+    assert_eq!(
+        plan_for(&s, &["xtask/src/api.rs"]),
+        affected::Plan::Crates(vec!["xtask".into()])
+    );
+}
+
+#[test]
+fn affected_reads_git_changes() {
+    let s = Sandbox::new("affectedgit");
+    s.git_repo();
+    assert_eq!(
+        affected::changed_files(&s.dir, None).unwrap(),
+        Vec::<String>::new()
+    );
+    s.append("app/cli/src/render.rs", "\n");
+    s.write("app/cli/src/new_file.rs", "");
+    assert_eq!(
+        affected::changed_files(&s.dir, None).unwrap(),
+        vec![
+            "app/cli/src/new_file.rs".to_string(),
+            "app/cli/src/render.rs".to_string()
+        ]
+    );
 }

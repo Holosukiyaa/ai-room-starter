@@ -63,6 +63,7 @@ cargo xtask new app/server --id A1 --title "HTTP 入口" --bin
 | `cargo xtask check` | 体检，只读，CI 用 |
 | `cargo xtask lock [--force]` | 写好 `ROOM.md` 后登记指纹；接口变了但文档没改时会拒绝 |
 | `cargo xtask gate` | pre-commit 用：检查暂存区快照（体检 + 密钥扫描 + fmt），不会替你改文件或 `git add` |
+| `cargo xtask test [--all] [--base main] [--dry-run]` | 只测改动的房间和依赖它们的房间；`--all` 跑全部 |
 | `cargo xtask hooks` | 安装 pre-commit 钩子 |
 | `cargo xtask ci` | fmt + 体检 + clippy + 全量测试 |
 

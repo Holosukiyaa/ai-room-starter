@@ -9,10 +9,10 @@
 2. **进房间读两个文件**：`ROOM.md`（速读卡，≤ 600 字）+ `__init__.py`（大门，读完它就读完了全部对外接口）。需要改实现时再读 `_xxx.py` 私有模块。
 3. **改完跑**：
    ```bash
-   python -m unittest discover -s myapp -t .
+   python tools/rooms.py test    # 只测改动的房间 + 依赖它们的房间
    python tools/rooms.py check
    ```
-   0 阻断才算完成。黄灯要看，但不用为了消黄灯机械拆文件。
+   0 阻断才算完成。黄灯要看，但不用为了消黄灯机械拆文件。**不要在本地跑全量测试**，那是 CI 的事。
 
 ## 一间房长什么样
 
@@ -26,6 +26,25 @@ myapp/core/pricing/
 ```
 
 可执行房间（`--main`）的 `__init__.py` 写 `__all__: list[str] = []`，入口放在 `__main__.py`，用 `python -m myapp.app.<名字>` 运行。它的「对外接口」是命令行参数：参数定义放进 `_args.py`，在 `room.toml` 写 `interface = ["_args.py"]`，参数一变就会要求更新 `ROOM.md`。
+
+## 测试：不是保命符
+
+这个仓库里保命的是：房间边界检查、接口指纹加 `ROOM.md`、提交门禁。测试只做一件事：**证明大门的行为和 `ROOM.md` 写的一致**。不要为了「以防万一」加测试。
+
+**写什么**
+- 每个导出能力：1 个正常路径；`ROOM.md`「边界与雷区」里的每一条：1 个用例。说明里没写的边界，要么补进说明，要么就不测。
+- 库房间的测试只从大门导入（`from myapp.core.pricing import total`），私有函数通过公开接口间接覆盖；可执行房间可以直接测 `_run`。
+- 修 bug：先找已有用例，往里加一个断言或一组数据；只有确实是新行为才新建用例。
+
+**不写什么**
+- 测私有实现细节；给构造函数、属性、常量写测试；同一个断言换十组数据；为凑覆盖率写断言。
+- `time.sleep`、真实网络、真实数据库、巨型快照。需要外部能力就用 `Protocol` 注入假实现。
+
+**删测试是正常工作**：合并重复的、删掉过时的。预算超了就先删再写。
+
+**预算（阻断）**：每间房的测试非空行 ≤ 正式代码非空行 × `max_test_ratio`（默认 1.0，保底 80 行）。`tests/` 里的文件和任何 `test_*.py` 都算测试。确实需要更多（解析器、规则组合特别多），在 `room.toml` 写 `test_ratio = 2.0` 和具体的 `test_ratio_reason`。
+
+**怎么跑**：改完只跑 `python tools/rooms.py test`（加 `--dry-run` 先看会跑哪些）。`test --all` 和全量测试留给 CI 和合并前。
 
 ## 规则（全部由 `python tools/rooms.py check` 把关）
 
@@ -58,6 +77,7 @@ python tools/rooms.py new core/billing --id C2 --title "计费"        # 新建�
 python tools/rooms.py new app/server --id A2 --title "HTTP 入口" --main
 python tools/rooms.py map        # 刷新 MAP.md
 python tools/rooms.py check      # 体检
+python tools/rooms.py test       # 只测受影响的房间（--dry-run 先看计划，--all 跑全部）
 python tools/rooms.py lock       # 写完/改完 ROOM.md 后登记
 python tools/rooms.py ci         # 体检 + 全量测试（装了 ruff 会顺便 lint）
 ```

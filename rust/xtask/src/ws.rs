@@ -12,6 +12,10 @@ pub struct Config {
     pub max_doc_chars: usize,
     pub max_doc_bytes: usize,
     pub max_room_lines: usize,
+    /// 测试预算：测试行数 ≤ 正式代码行数 × 这个倍数（房间可用 test_ratio + 理由单独放宽）。
+    pub max_test_ratio: f64,
+    /// 测试预算保底行数：小房间也能写几个像样的用例。
+    pub min_test_budget: usize,
 }
 
 pub struct Room {
@@ -148,6 +152,8 @@ pub fn load_at(dir: &Path) -> Result<Workspace, String> {
         max_doc_chars: num("max_doc_chars", 600),
         max_doc_bytes: num("max_doc_bytes", 2048),
         max_room_lines: num("max_room_lines", 1200),
+        max_test_ratio: c["max_test_ratio"].as_f64().unwrap_or(1.0),
+        min_test_budget: num("min_test_budget", 80),
     };
 
     let mut rooms = Vec::new();

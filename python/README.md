@@ -71,6 +71,7 @@ Python 没有编译器帮忙守边界，所以 `rooms.py` 把常见的绕过写�
 | `check` | 体检，只读，CI 用 |
 | `lock [--force]` | 写好 `ROOM.md` 后登记指纹；接口变了但文档没改时会拒绝 |
 | `gate` | pre-commit 用：检查暂存区快照（体检 + 密钥扫描 + ruff），不会替你改文件或 `git add` |
+| `test [--all] [--base main] [--dry-run]` | 只测改动的房间和依赖它们的房间；`--all` 跑全部 |
 | `hooks` | 安装 pre-commit 钩子 |
 | `ci` | 体检 + 全量测试（+ ruff） |
 

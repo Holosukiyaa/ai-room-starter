@@ -14,6 +14,10 @@ layer_labels = { app = "应用入口：CLI / HTTP / UI，负责装配和 IO", co
 max_doc_chars = 600   # ROOM.md 非空白字符上限
 max_doc_bytes = 2048  # ROOM.md 字节上限
 max_room_lines = 1200 # 单房代码行数黄灯线（不含 tests/）
+# 测试预算（阻断）：测试非空行 ≤ 正式代码非空行 × max_test_ratio，小房间保底 min_test_budget 行。
+# 确实需要更多测试的房间，在它的 room.toml 写 test_ratio = 2.0 和 test_ratio_reason = "理由"。
+max_test_ratio = 1.0
+min_test_budget = 80
 
 [tool.ruff]
 line-length = 100

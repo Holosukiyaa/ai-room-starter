@@ -4,6 +4,7 @@ use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use syn::spanned::Spanned;
 use syn::{Attribute, Fields, ImplItem, Item, ItemImpl, TraitItem, UseTree, Visibility};
 
 /// 房间目录下所有 .rs 文件（跳过 target/）。
@@ -31,6 +32,87 @@ pub fn rs_files(dir: &Path) -> Vec<PathBuf> {
 
 fn is_pub(v: &Visibility) -> bool {
     matches!(v, Visibility::Public(_))
+}
+
+// ───────────────────────── 测试代码识别 ─────────────────────────
+
+fn item_attrs(item: &Item) -> &[Attribute] {
+    match item {
+        Item::Fn(i) => &i.attrs,
+        Item::Mod(i) => &i.attrs,
+        Item::Impl(i) => &i.attrs,
+        Item::Struct(i) => &i.attrs,
+        Item::Enum(i) => &i.attrs,
+        Item::Const(i) => &i.attrs,
+        Item::Static(i) => &i.attrs,
+        Item::Use(i) => &i.attrs,
+        Item::Trait(i) => &i.attrs,
+        Item::Type(i) => &i.attrs,
+        Item::Macro(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+fn is_test_item(item: &Item) -> bool {
+    let attrs = item_attrs(item);
+    is_cfg_test(attrs) || attrs.iter().any(|a| a.path().is_ident("test"))
+}
+
+/// 源码文件里内联测试（`#[cfg(test)]` 条目、`#[test]` 函数）占的非空行数。
+pub fn inline_test_lines(text: &str, file: &syn::File) -> usize {
+    fn walk(items: &[Item], out: &mut Vec<(usize, usize)>) {
+        for it in items {
+            if is_test_item(it) {
+                let sp = it.span();
+                out.push((sp.start().line, sp.end().line));
+            } else if let Item::Mod(m) = it
+                && let Some((_, inner)) = &m.content
+            {
+                walk(inner, out);
+            }
+        }
+    }
+    let mut ranges = Vec::new();
+    walk(&file.items, &mut ranges);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut counted = vec![false; lines.len()];
+    for (start, end) in ranges {
+        for slot in counted
+            .iter_mut()
+            .take(end.min(lines.len()))
+            .skip(start.saturating_sub(1))
+        {
+            *slot = true;
+        }
+    }
+    lines
+        .iter()
+        .zip(counted)
+        .filter(|(l, c)| *c && !l.trim().is_empty())
+        .count()
+}
+
+/// `#[cfg(test)] mod x;` 指向的文件和目录：里面的代码整份算测试。
+pub fn test_mod_paths(path: &Path, file: &syn::File) -> Vec<PathBuf> {
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let dir = if matches!(stem, "lib" | "main" | "mod") {
+        parent.to_path_buf()
+    } else {
+        parent.join(stem)
+    };
+    let mut out = Vec::new();
+    for it in &file.items {
+        if let Item::Mod(m) = it
+            && m.content.is_none()
+            && is_cfg_test(&m.attrs)
+        {
+            let name = m.ident.to_string();
+            out.push(dir.join(format!("{name}.rs")));
+            out.push(dir.join(name));
+        }
+    }
+    out
 }
 
 fn is_cfg_test(attrs: &[Attribute]) -> bool {

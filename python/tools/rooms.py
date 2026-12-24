@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -47,6 +48,7 @@ HELP = """
   check                                          体检（只读，CI 用）
   lock [--force]                                 登记接口指纹（改完 ROOM.md 后运行）
   gate                                           提交前门禁：检查暂存区快照（+ ruff）
+  test [--all] [--base <分支>] [--dry-run]       只测改动的房间和依赖它们的房间（--all 跑全部）
   hooks                                          安装 git pre-commit 钩子
   ci                                             体检 + 全量测试（+ ruff）
 """
@@ -68,6 +70,8 @@ class Config:
     max_doc_chars: int
     max_doc_bytes: int
     max_room_lines: int
+    max_test_ratio: float = 1.0
+    min_test_budget: int = 80
 
 
 @dataclass
@@ -135,6 +139,8 @@ def load() -> Workspace:
         max_doc_chars=int(c.get("max_doc_chars", 600)),
         max_doc_bytes=int(c.get("max_doc_bytes", 2048)),
         max_room_lines=int(c.get("max_room_lines", 1200)),
+        max_test_ratio=float(c.get("max_test_ratio", 1.0)),
+        min_test_budget=int(c.get("min_test_budget", 80)),
     )
     rooms: list[Room] = []
     for layer in cfg.layers:
@@ -159,7 +165,8 @@ def load() -> Workspace:
 
 @dataclass
 class Facts:
-    lines: int = 0
+    lines: int = 0  # 正式代码非空行
+    test_lines: int = 0  # 测试代码非空行（tests/ 与 test_*.py）
     exports: list[str] = field(default_factory=list)
     has_main: bool = False
     api: str = ""
@@ -276,9 +283,12 @@ def analyze(ws: Workspace, room: Room, exports_of: dict[str, list[str]]) -> Fact
     f.exports = exports_of.get(room.name, [])
     f.has_main = (room.dir / "__main__.py").is_file()
     for path in py_files(room.dir):
-        text_lines = path.read_text("utf-8-sig", errors="replace").splitlines()
-        if "tests" not in path.relative_to(room.dir).parts:
-            f.lines += len(text_lines)
+        text = path.read_text("utf-8-sig", errors="replace")
+        non_blank = sum(1 for line in text.splitlines() if line.strip())
+        if is_test_file(path, room.dir):
+            f.test_lines += non_blank
+        else:
+            f.lines += non_blank
         tree = parse(path, f)
         if tree is None:
             continue
@@ -753,6 +763,20 @@ def check(ws: Workspace, facts: list[Facts], use_git: bool = True) -> tuple[list
                 f'确属高内聚可在 room.toml 写 waive_size = "理由"'
             )
 
+        # 5b. 测试预算：测试不是保命符，只验证大门的行为
+        if "test_ratio" in room.meta and not room.field("test_ratio_reason"):
+            errors.append(
+                f"{tag} 写了 test_ratio 就必须写 test_ratio_reason（这间房为什么需要更多测试）"
+            )
+        budget, ratio = test_budget(ws, room, f)
+        if f.test_lines > budget:
+            errors.append(
+                f"{tag} 测试 {f.test_lines} 行，超出预算 {budget} 行"
+                f"（正式代码 {f.lines} 行 × {ratio}，保底 {cfg.min_test_budget}）："
+                "合并重复用例、删掉测私有实现的测试，只留「大门行为 + ROOM.md 里的边界」；"
+                "确实需要就在 room.toml 写 test_ratio 和 test_ratio_reason"
+            )
+
         # 6. 接口变了，速读卡必须跟上
         prev = lock.get(room.id)
         if prev is None:
@@ -1035,7 +1059,10 @@ def cmd_check(use_git: bool = True) -> None:
     errors, warnings = check(ws, facts, use_git)
     print(f"=== 房间体检 · {len(ws.rooms)} 间房 ===")
     for r, f in zip(ws.rooms, facts, strict=False):
-        print(f"  {r.id:<4} {r.title:<10} {r.rel:<28} {f.lines:>5} 行")
+        budget, _ = test_budget(ws, r, f)
+        print(
+            f"  {r.id:<4} {r.title:<10} {r.rel:<28} 代码 {f.lines:>5} 行 · 测试 {f.test_lines:>4}/{budget} 行"
+        )
     for e in errors:
         print(f"[阻断] {e}")
     for w in warnings:
@@ -1153,6 +1180,114 @@ def cmd_ci() -> None:
 def run(cmd: list[str], msg: str, cwd: Path = ROOT) -> None:
     if subprocess.run(cmd, cwd=cwd, check=False).returncode != 0:
         raise Fail(msg)
+
+
+# ───────────────────────── 只测受影响的房间 ─────────────────────────
+
+
+def changed_files(base: str | None) -> list[str] | None:
+    """相对项目根目录的改动文件：工作区 + 暂存区相对 HEAD，加上未跟踪文件；
+    base 给了就再加上 base...HEAD 的提交差异。拿不到（不是 git 仓库、还没有提交）时返回 None。"""
+
+    def git(*args: str) -> list[str] | None:
+        r = subprocess.run(
+            ["git", "-c", "core.quotepath=false", *args],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        if r.returncode != 0:
+            return None
+        return [line.strip() for line in r.stdout.splitlines() if line.strip()]
+
+    files = git("diff", "--name-only", "--relative", "HEAD")
+    others = git("ls-files", "--others", "--exclude-standard")
+    if files is None or others is None:
+        return None
+    files += others
+    if base:
+        extra = git("diff", "--name-only", "--relative", f"{base}...HEAD")
+        if extra is None:
+            return None
+        files += extra
+    return sorted(set(files))
+
+
+def test_plan(
+    ws: Workspace, facts: list[Facts], changed: list[str]
+) -> tuple[str, list[Room], bool]:
+    """返回 (跑全部的原因或空串, 要测的房间, 是否测 tools/)。"""
+    hit: set[str] = set()
+    tools = False
+    for p in changed:
+        if p == "pyproject.toml":
+            return (f"根配置 {p} 变了", [], False)
+        if p.startswith("tools/"):
+            tools = True
+            continue
+        for r in ws.rooms:
+            if p.startswith(r.rel + "/"):
+                hit.add(r.name)
+    dependents: dict[str, set[str]] = {}
+    for r, f in zip(ws.rooms, facts, strict=True):
+        for d in set(r.depends) | f.deps:
+            dependents.setdefault(d, set()).add(r.name)
+    todo = list(hit)
+    while todo:
+        for d in dependents.get(todo.pop(), ()):
+            if d not in hit:
+                hit.add(d)
+                todo.append(d)
+    return ("", [r for r in ws.rooms if r.name in hit], tools)
+
+
+def cmd_test(args: list[str]) -> None:
+    """只测受影响的房间：本地和 AI 默认用这个；全量测试交给 --all 和 CI。"""
+    base = args[args.index("--base") + 1] if "--base" in args[:-1] else None
+    ws = load()
+    facts = analyze_all(ws)
+    if "--all" in args:
+        why, rooms, tools = "指定了 --all", [], False
+    else:
+        changed = changed_files(base)
+        if changed is None:
+            why, rooms, tools = "拿不到 git 改动（不是 git 仓库或还没有提交）", [], False
+        else:
+            why, rooms, tools = test_plan(ws, facts, changed)
+    unittest = [sys.executable, "-m", "unittest", "discover", "-t", ".", "-p", "test_*.py", "-s"]
+    cmds: list[list[str]] = []
+    if why:
+        print(f"[test] 跑全部：{why}")
+        cmds.append([*unittest, ws.config.package])
+        tools = (ROOT / "tools" / "test_rooms.py").is_file()
+    elif not rooms and not tools:
+        print("[test] 改动没有涉及任何房间或 tools/，不用跑测试")
+        return
+    else:
+        print("[test] 将测试：" + " ".join([r.id for r in rooms] + (["tools"] if tools else [])))
+        cmds += [[*unittest, r.rel] for r in rooms]
+    if tools:
+        cmds.append(
+            [sys.executable, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"]
+        )
+    for c in cmds:
+        print("[test] " + " ".join(c[1:]))
+    if "--dry-run" in args:
+        return
+    for c in cmds:
+        run(c, "测试没过")
+
+
+def is_test_file(path: Path, room_dir: Path) -> bool:
+    return "tests" in path.relative_to(room_dir).parts or path.name.startswith("test_")
+
+
+def test_budget(ws: Workspace, room: Room, f: Facts) -> tuple[int, float]:
+    """这间房的测试预算（行）和倍数。"""
+    ratio = float(room.meta.get("test_ratio", ws.config.max_test_ratio))
+    return max(ws.config.min_test_budget, math.ceil(f.lines * ratio)), ratio
 
 
 # ───────────────────────── 脚手架 ─────────────────────────
@@ -1395,6 +1530,8 @@ def main(argv: list[str]) -> int:
             cmd_check(use_git="--no-git" not in rest)
         elif cmd == "lock":
             cmd_lock("--force" in rest)
+        elif cmd == "test":
+            cmd_test(rest)
         elif cmd == "gate":
             cmd_gate(lint="--no-lint" not in rest)
         elif cmd == "hooks":
